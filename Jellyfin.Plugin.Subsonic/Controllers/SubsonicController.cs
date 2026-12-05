@@ -669,6 +669,23 @@ public class SubsonicController : ControllerBase
             Limit = size,
             Recursive = true,
         };
+
+        // Honor the optional genre/fromYear/toYear filters — Tempus's genre "shuffle"
+        // calls getRandomSongs?genre=X, and its year/decade views pass fromYear/toYear.
+        var genre = p.Get("genre");
+        if (!string.IsNullOrEmpty(genre))
+            query.Genres = new List<string> { genre };
+
+        var hasFrom = int.TryParse(p.Get("fromYear"), out var fromYear);
+        var hasTo = int.TryParse(p.Get("toYear"), out var toYear);
+        if (hasFrom || hasTo)
+        {
+            var lo = hasFrom ? fromYear : 0;
+            var hi = hasTo ? toYear : DateTime.UtcNow.Year + 1;
+            if (lo > hi) (lo, hi) = (hi, lo);
+            query.Years = Enumerable.Range(lo, hi - lo + 1).ToArray();
+        }
+
         ApplyFolderScoping(query, GetEffectiveFolderIds(auth, p.MusicFolderId));
         var songs = _library.GetItemList(query).OfType<Audio>().Select(ToSongWithArtist).ToList();
 
