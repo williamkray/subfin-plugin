@@ -193,6 +193,18 @@ expect "new bookmark after a clear has a new created" "$(jq -r --arg c "$(jq -r 
 expect "deleteBookmark on audiobook" "$(code deleteBookmark "$OQ" "id=$BOOK")" ok
 expect "deleteBookmark clears it" "$(bmk)" null
 expect "Jellyfin resume point cleared" "$(jfpos | jq -c '.[1]')" 0
+# One play = one play count, however many now-playing scrobbles a client sends (Tempus: one per stream/seek)
+pc() { curl -s "$BASE/Users/$OWNER_ID/Items/$1" -H "$AH" | jq -r '.UserData.PlayCount // 0'; }
+PC0=$(pc "$BOOK"); for _ in 1 2 3; do api scrobble "$OQ" "id=$BOOK&submission=false" >/dev/null; done
+expect "audiobook: repeated now-playing counts one play" "$(( $(pc "$BOOK") - PC0 ))" 1
+api deleteBookmark "$OQ" "id=$BOOK" >/dev/null
+# Music: Jellyfin's own count per play differs by version (10.11 also counts the completed stop),
+# but repeating now-playing within one play must not add plays
+play() { local n=$1 _; for _ in $(seq 1 "$n"); do api scrobble "$OQ" "id=$SONG2&submission=false" >/dev/null; done; api scrobble "$OQ" "id=$SONG2&submission=true" >/dev/null; }
+PC0=$(pc "$SONG2"); play 1; D1=$(( $(pc "$SONG2") - PC0 ))
+PC0=$(pc "$SONG2"); play 3; D3=$(( $(pc "$SONG2") - PC0 ))
+expect "music: repeated now-playing adds no plays" "$D3" "$D1"
+expect "music: a play counts" "$([ "$D1" -ge 1 ] && echo yes || echo "$D1")" yes
 expect "XML getBookmarks well-formed" "$(curl -s "$R/getBookmarks.view?${OQ/&f=json/}" | grep -c '<bookmarks')" 1
 
 echo "== podcasts"

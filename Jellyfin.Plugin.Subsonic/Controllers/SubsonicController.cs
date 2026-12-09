@@ -1043,15 +1043,19 @@ public partial class SubsonicController : ControllerBase
         {
             var session = await SubsonicSession(auth, user);
 
-            await _sessions.OnPlaybackStart(new PlaybackStartInfo
-            {
-                ItemId = guid,
-                SessionId = session.Id,
-                PositionTicks = positionTicks ?? (resumable ? _userData.GetUserData(user, item)?.PlaybackPositionTicks ?? 0L : 0L),
-                PlayMethod = PlayMethod.DirectPlay,
-                IsPaused = false,
-                CanSeek = true
-            });
+            // A playback start counts a play in Jellyfin. Clients repeat now-playing scrobbles
+            // within one play (Tempus: on every stream/seek) and follow them with the submission
+            // scrobble, so only start when this client's session isn't already playing the item.
+            if (session.NowPlayingItem?.Id != guid)
+                await _sessions.OnPlaybackStart(new PlaybackStartInfo
+                {
+                    ItemId = guid,
+                    SessionId = session.Id,
+                    PositionTicks = positionTicks ?? (resumable ? _userData.GetUserData(user, item)?.PlaybackPositionTicks ?? 0L : 0L),
+                    PlayMethod = PlayMethod.DirectPlay,
+                    IsPaused = false,
+                    CanSeek = true
+                });
 
             if (isSubmission && reportPosition)
             {
