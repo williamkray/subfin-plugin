@@ -25,4 +25,13 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Leave empty to allow all origins (default for local dev).
     /// </summary>
     public string CorsOrigins { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Jellyfin library (virtual folder ItemId) holding podcast shows, one folder per show, as
+    /// produced by a podcast provider plugin (e.g. JellyPodcast). Empty = podcasts disabled.
+    /// Jellyfin 12.x builds only. A Books library is recommended (Jellyfin keeps resume positions for
+    /// AudioBook items; for Music-library Audio it discards them and marks partial plays as played).
+    /// A Music-type podcast library is hidden from music browsing.
+    /// </summary>
+    public string PodcastLibraryId { get; set; } = string.Empty;
 }

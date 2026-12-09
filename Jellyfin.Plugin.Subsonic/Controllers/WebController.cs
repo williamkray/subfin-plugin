@@ -260,7 +260,7 @@ public class WebController : ControllerBase
             return Ok(new { artists = Array.Empty<object>(), albums = Array.Empty<object>(), songs = Array.Empty<object>(), playlists = Array.Empty<object>() });
 
         count = Math.Clamp(count, 1, 50);
-        var folderIds = EffectiveFolderIds(user.Username);
+        var folderIds = EffectiveFolderIds(user);
 
         // Artists: reuse the cached tag-entity index (same key search3/getIndexes populate)
         // so IDs work with AlbumArtistIds; fall back to building it fresh on a cache miss.
@@ -529,6 +529,7 @@ public class WebController : ControllerBase
 
         var allFolders = _library.GetVirtualFolders()
             .Where(f => f.CollectionType == MediaBrowser.Model.Entities.CollectionTypeOptions.music)
+            .Where(f => !SubsonicController.IsPodcastLibrary(f.ItemId))
             .Select(f => new { id = f.ItemId, name = f.Name ?? "" });
         var selected = SubsonicStore.GetUserLibrarySettings(username);
         return Ok(new { folders = allFolders, selected });
@@ -561,11 +562,11 @@ public class WebController : ControllerBase
         return user == null ? (null, Unauthorized()) : (user, null);
     }
 
-    /// <summary>Resolve the user's saved library folder selection, or null for no restriction.</summary>
-    private static List<string>? EffectiveFolderIds(string subsonicUsername)
+    /// <summary>The user's saved library selection, scoped exactly like the /rest side (same artist-index cache key).</summary>
+    private List<string>? EffectiveFolderIds(User user)
     {
-        var saved = SubsonicStore.GetUserLibrarySettings(subsonicUsername);
-        return saved.Count == 0 ? null : saved;
+        var saved = SubsonicStore.GetUserLibrarySettings(user.Username);
+        return SubsonicController.ScopeFolderIds(_library, user, saved.Count == 0 ? null : saved, clientRequested: false);
     }
 
     /// <summary>Returns true if the device with the given id belongs to the given user.</summary>

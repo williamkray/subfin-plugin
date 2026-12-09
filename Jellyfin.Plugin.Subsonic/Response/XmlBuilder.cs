@@ -100,7 +100,7 @@ public static class XmlBuilder
         w.WriteEndElement();
     });
 
-    public static string User(string username, bool downloadRole = true, bool streamRole = true) => OkEnvelope(w =>
+    public static string User(string username, bool downloadRole = true, bool streamRole = true, bool podcastRole = false) => OkEnvelope(w =>
     {
         w.WriteStartElement("user", Ns);
         w.WriteAttributeString("username", username);
@@ -113,7 +113,7 @@ public static class XmlBuilder
         w.WriteAttributeString("playlistRole", "true");
         w.WriteAttributeString("coverArtRole", "false");
         w.WriteAttributeString("commentRole", "false");
-        w.WriteAttributeString("podcastRole", "false");
+        w.WriteAttributeString("podcastRole", podcastRole ? "true" : "false");
         w.WriteAttributeString("streamRole", streamRole ? "true" : "false");
         w.WriteAttributeString("jukeboxRole", "false");
         w.WriteAttributeString("shareRole", "false");
@@ -130,10 +130,16 @@ public static class XmlBuilder
         w.WriteEndElement();
     });
 
-    public static string OpenSubsonicExtensions() => OkEnvelope(w =>
+    /// <summary>Extensions every build supports; podcast-dependent ones are appended by the controller.</summary>
+    public static readonly (string Name, int[] Versions)[] BaseExtensions =
+        [("template", [1]), ("transcodeOffset", [1]), ("songLyrics", [1])];
+
+    public static string OpenSubsonicExtensions() => OpenSubsonicExtensions(BaseExtensions);
+
+    public static string OpenSubsonicExtensions(IEnumerable<(string Name, int[] Versions)> extensions) => OkEnvelope(w =>
     {
         w.WriteStartElement("openSubsonicExtensions", Ns);
-        foreach (var (name, versions) in new[] { ("template", new[] { 1 }), ("transcodeOffset", new[] { 1 }), ("songLyrics", new[] { 1 }) })
+        foreach (var (name, versions) in extensions)
         {
             w.WriteStartElement("extension", Ns);
             w.WriteAttributeString("name", name);
@@ -147,6 +153,35 @@ public static class XmlBuilder
         }
         w.WriteEndElement();
     });
+
+    // ── Podcasts ─────────────────────────────────────────────────────────────
+
+    /// <summary>getPodcasts: &lt;podcasts&gt;&lt;channel ...&gt;&lt;episode .../&gt;&lt;/channel&gt;&lt;/podcasts&gt;</summary>
+    public static string Podcasts(List<Dictionary<string, object?>> channels) => OkEnvelope(w =>
+    {
+        w.WriteStartElement("podcasts", Ns);
+        foreach (var c in channels)
+        {
+            w.WriteStartElement("channel", Ns);
+            WriteSongAttrs(w, c);   // scalar attrs first; the episode list is skipped here
+            if (c.TryGetValue("episode", out var eps) && eps is List<Dictionary<string, object?>> episodes)
+                foreach (var e in episodes) WriteDictAsElement(w, "episode", e);
+            w.WriteEndElement();
+        }
+        w.WriteEndElement();
+    });
+
+    /// <summary>getNewestPodcasts: &lt;newestPodcasts&gt;&lt;episode .../&gt;&lt;/newestPodcasts&gt;</summary>
+    public static string NewestPodcasts(List<Dictionary<string, object?>> episodes) => OkEnvelope(w =>
+    {
+        w.WriteStartElement("newestPodcasts", Ns);
+        foreach (var e in episodes) WriteDictAsElement(w, "episode", e);
+        w.WriteEndElement();
+    });
+
+    /// <summary>getPodcastEpisode (OpenSubsonic): &lt;podcastEpisode .../&gt;</summary>
+    public static string PodcastEpisode(Dictionary<string, object?> episode) => OkEnvelope(w =>
+        WriteDictAsElement(w, "podcastEpisode", episode));
 
     // ── Music Folders ────────────────────────────────────────────────────────
 

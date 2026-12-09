@@ -6,10 +6,10 @@
 #
 # Creates (fresh, under workdir, default /tmp/subfin-it):
 #   - container "subfin-it" on <port> (default 8099) → 8096
-#   - libraries lib1 + lib2 from make-fixtures.sh
+#   - libraries lib1 + lib2 from make-fixtures.sh (+ Music-type "podcasts" library and Subfin PodcastLibraryId on 12.x ABIs only)
 #   - admin "owner" (all libraries) and "restricted" (lib1 only), password "password123"
 #   - one linked Subsonic device each
-# Writes <workdir>/env with BASE, OWNER_P, RESTRICTED_P, ADMIN_TOKEN, RESTRICTED_ID, LIB1_ID, LIB2_ID.
+# Writes <workdir>/env with BASE, OWNER_P, RESTRICTED_P, ADMIN_TOKEN, RESTRICTED_ID, LIB1_ID, LIB2_ID, PODCAST_LIB_ID (empty on 10.11).
 set -euo pipefail
 
 IMAGE="$1"; DLL="$2"; VERSION="$3"; ABI="$4"; PORT="${5:-8099}"; WORK="${6:-/tmp/subfin-it}"
@@ -60,14 +60,20 @@ for lib in lib1 lib2; do
     -H 'Content-Type: application/json' \
     -d "{\"LibraryOptions\":{\"PathInfos\":[{\"Path\":\"/media/$lib\"}]}}" >/dev/null
 done
+PODCASTS=false; EXPECT=12   # 10 tracks in lib1 + 2 in lib2
+case "$ABI" in 12.*) PODCASTS=true; EXPECT=15   # + 3 podcast episodes
+  curl -sf -X POST "$J/Library/VirtualFolders?name=podcasts&collectionType=music&refreshLibrary=false" -H "$AH" \
+    -H 'Content-Type: application/json' \
+    -d '{"LibraryOptions":{"PathInfos":[{"Path":"/media/podcasts"}]}}' >/dev/null ;;
+esac
 curl -sf -X POST "$J/Library/Refresh" -H "$AH" >/dev/null
 
-# Wait for the scan: 10 tracks in lib1 + 2 in lib2
+# Wait for the scan
 for _ in $(seq 1 90); do
   n=$(curl -s "$J/Items?Recursive=true&IncludeItemTypes=Audio&Limit=0" -H "$AH" | jq -r '.TotalRecordCount // 0')
-  [ "$n" -ge 12 ] && break; sleep 2
+  [ "$n" -ge "$EXPECT" ] && break; sleep 2
 done
-[ "${n:-0}" -ge 12 ] || { echo "library scan incomplete ($n tracks)" >&2; exit 1; }
+[ "${n:-0}" -ge "$EXPECT" ] || { echo "library scan incomplete ($n tracks)" >&2; exit 1; }
 # ...and for tag extraction (every fixture track has a track number)
 for _ in $(seq 1 60); do
   missing=$(curl -s "$J/Items?Recursive=true&IncludeItemTypes=Audio" -H "$AH" | jq '[.Items[] | select(.IndexNumber == null)] | length')
@@ -78,6 +84,15 @@ done
 LIBS=$(curl -sf "$J/Library/VirtualFolders" -H "$AH")
 LIB1_ID=$(echo "$LIBS" | jq -r '.[] | select(.Name=="lib1") | .ItemId')
 LIB2_ID=$(echo "$LIBS" | jq -r '.[] | select(.Name=="lib2") | .ItemId')
+
+PODCAST_LIB_ID=""
+if $PODCASTS; then
+  PODCAST_LIB_ID=$(echo "$LIBS" | jq -r '.[] | select(.Name=="podcasts") | .ItemId')
+  [ -n "$PODCAST_LIB_ID" ] || { echo "podcasts library not found" >&2; exit 1; }
+  PLUGIN_ID=4a3b2c1d-e5f6-7890-abcd-ef1234567890
+  curl -sf "$J/Plugins/$PLUGIN_ID/Configuration" -H "$AH" | jq -c --arg l "$PODCAST_LIB_ID" '.PodcastLibraryId=$l' \
+    | curl -sf -X POST "$J/Plugins/$PLUGIN_ID/Configuration" -H "$AH" -H 'Content-Type: application/json' -d @- >/dev/null
+fi
 
 RESTRICTED_ID=$(curl -sf -X POST "$J/Users/New" -H "$AH" -H 'Content-Type: application/json' \
   -d '{"Name":"restricted","Password":"password123"}' | jq -r .Id)
@@ -101,5 +116,6 @@ ADMIN_TOKEN=$ADMIN_TOKEN
 RESTRICTED_ID=$RESTRICTED_ID
 LIB1_ID=$LIB1_ID
 LIB2_ID=$LIB2_ID
+PODCAST_LIB_ID=$PODCAST_LIB_ID
 ENV
 echo "[setup] Jellyfin $IMAGE ready at $J with Subfin $VERSION — env: $WORK/env"

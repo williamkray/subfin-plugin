@@ -31,6 +31,7 @@ using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Session;
+using MediaBrowser.Model.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -42,7 +43,7 @@ namespace Jellyfin.Plugin.Subsonic.Controllers;
 /// </summary>
 [ApiController]
 [Route("rest")]
-public class SubsonicController : ControllerBase
+public partial class SubsonicController : ControllerBase
 {
     private readonly SubsonicAuth _auth;
     private readonly ILibraryManager _library;
@@ -55,6 +56,7 @@ public class SubsonicController : ControllerBase
     private readonly IAuthenticationManager _authManager;
     private readonly ILyricManager _lyricManager;
     private readonly IServerApplicationHost _appHost;
+    private readonly ITaskManager _taskManager;
     private readonly ILogger<SubsonicController> _logger;
     private static readonly ConcurrentDictionary<string, byte> _refreshInProgress = new();
     // Stream proxy client: never follow redirects (they would drop Authorization); fail fast on
@@ -77,6 +79,7 @@ public class SubsonicController : ControllerBase
         IAuthenticationManager authManager,
         ILyricManager lyricManager,
         IServerApplicationHost appHost,
+        ITaskManager taskManager,
         ILogger<SubsonicController> logger)
     {
         _auth = auth;
@@ -90,6 +93,7 @@ public class SubsonicController : ControllerBase
         _authManager = authManager;
         _lyricManager = lyricManager;
         _appHost = appHost;
+        _taskManager = taskManager;
         _logger = logger;
     }
 
@@ -150,9 +154,20 @@ public class SubsonicController : ControllerBase
     {
         "ping" => (SubsonicEnvelope.Ok(), XmlBuilder.Ping()),
         "getlicense" => (SubsonicEnvelope.Ok(new() { ["license"] = new Dictionary<string, object> { ["valid"] = true, ["email"] = "", ["licenseExpires"] = "2099-01-01T00:00:00.000Z" } }), XmlBuilder.License()),
-        "getopensubsonicextensions" => (SubsonicEnvelope.Ok(new() { ["openSubsonicExtensions"] = new[] { new Dictionary<string, object> { ["name"] = "template", ["versions"] = new[] { 1 } }, new Dictionary<string, object> { ["name"] = "transcodeOffset", ["versions"] = new[] { 1 } }, new Dictionary<string, object> { ["name"] = "songLyrics", ["versions"] = new[] { 1 } } } }), XmlBuilder.OpenSubsonicExtensions()),
+        "getopensubsonicextensions" => OpenSubsonicExtensions(),
         _ => (SubsonicEnvelope.Error(ErrorCode.NotFound, "Not found"), XmlBuilder.ErrorEnvelope(ErrorCode.NotFound, "Not found"))
     };
+
+    private static (JsonObject Json, string Xml) OpenSubsonicExtensions()
+    {
+        var exts = XmlBuilder.BaseExtensions.ToList();
+        if (PodcastsConfigured) exts.Add(("getPodcastEpisode", [1]));
+        var json = SubsonicEnvelope.Ok(new()
+        {
+            ["openSubsonicExtensions"] = exts.Select(e => new Dictionary<string, object> { ["name"] = e.Name, ["versions"] = e.Versions }).ToList()
+        });
+        return (json, XmlBuilder.OpenSubsonicExtensions(exts));
+    }
 
     // ── Authenticated dispatch ───────────────────────────────────────────────
 
@@ -204,6 +219,10 @@ public class SubsonicController : ControllerBase
             "gettopsongs" => GetTopSongs(user, p, format),
             "getlyrics" => await GetLyrics(user, p, format),
             "getlyricsbysongid" => await GetLyricsBySongId(user, p, format),
+            "getpodcasts" => GetPodcasts(user, p, format),
+            "getnewestpodcasts" => GetNewestPodcasts(user, p, format),
+            "getpodcastepisode" => GetPodcastEpisode(user, p, format),
+            "refreshpodcasts" => RefreshPodcasts(user, format),
             "stream" => await Stream(auth, user, p),
             "download" => Download(auth, user, p),
             "getcoverart" => GetCoverArt(p),
@@ -248,6 +267,7 @@ public class SubsonicController : ControllerBase
         var musicFolders = virtualFolders
             .Where(f => f.CollectionType == MediaBrowser.Model.Entities.CollectionTypeOptions.music)
             .Where(f => Guid.TryParse(f.ItemId, out var fid) && _library.GetItemById<BaseItem>(fid, user) != null)
+            .Where(f => !IsPodcastLibrary(f.ItemId))   // served by getPodcasts instead
             .Select(f => (f.ItemId, f.Name ?? ""))
             .ToList();
 
@@ -283,7 +303,7 @@ public class SubsonicController : ControllerBase
     private List<(string Letter, List<(string Id, string Name, int AlbumCount)> Artists)> BuildArtistIndex(
         AuthResult auth, User user, string? musicFolderId)
     {
-        var folderIds = GetEffectiveFolderIds(auth, musicFolderId);
+        var folderIds = GetEffectiveFolderIds(auth, user, musicFolderId);
         var cacheKey = $"artistIndex:{auth.JellyfinUserId}:{(folderIds == null ? "all" : string.Join(",", folderIds.OrderBy(x => x)))}";
         const long TtlMs = 15L * 60 * 1000;
 
@@ -345,7 +365,7 @@ public class SubsonicController : ControllerBase
         var artist = _library.GetItemById<MusicArtist>(guid, user);
         if (artist == null) return ErrorResponse(format, ErrorCode.NotFound, "Artist not found");
 
-        var folderIds = GetEffectiveFolderIds(auth, null);
+        var folderIds = GetEffectiveFolderIds(auth, user, null);
 
         var query = new InternalItemsQuery(user)
         {
@@ -481,7 +501,7 @@ public class SubsonicController : ControllerBase
                 IncludeItemTypes = [BaseItemKind.MusicArtist],
                 Recursive = true,
             };
-            ApplyFolderScoping(folderQuery, GetEffectiveFolderIds(auth, null));
+            ApplyFolderScoping(folderQuery, GetEffectiveFolderIds(auth, user, null));
             var folderEntities = _library.GetItemList(folderQuery)
               .OfType<MusicArtist>()
               .Where(a => a.ParentId != Guid.Empty && CanonicalArtistKey(a.Name ?? "") == targetKey)
@@ -538,7 +558,7 @@ public class SubsonicController : ControllerBase
 
         // Search the artist index (tag entities, file-tag names) rather than GetItemList(MusicArtist)
         // which returns folder/hierarchy entities with Jellyfin-normalized names (e.g. "B.I.G_" instead of "B.I.G.").
-        var folderIdsForSearch = GetEffectiveFolderIds(auth, null);
+        var folderIdsForSearch = GetEffectiveFolderIds(auth, user, null);
         var cacheKeyForSearch = $"artistIndex:{auth.JellyfinUserId}:{(folderIdsForSearch == null ? "all" : string.Join(",", folderIdsForSearch.OrderBy(x => x)))}";
         var cachedForSearch = SubsonicStore.GetDerivedCache(cacheKeyForSearch);
         var artistIndex = cachedForSearch != null
@@ -554,23 +574,28 @@ public class SubsonicController : ControllerBase
             .Select(a => new Dictionary<string, object?> { ["id"] = a.Id, ["name"] = a.Name, ["coverArt"] = $"ar-{a.Id}", ["albumCount"] = a.AlbumCount })
             .ToList();
 
-        var albums = _library.GetItemList(new InternalItemsQuery(user)
+        // Same library scope as the artist half (saved selection; never the podcast library)
+        var albumQuery = new InternalItemsQuery(user)
         {
             SearchTerm = query,
             IncludeItemTypes = [BaseItemKind.MusicAlbum],
             Limit = albumCount,
             StartIndex = albumOffset,
             Recursive = true,
-        }).OfType<MusicAlbum>().Select(ToAlbumWithArtist).ToList();
+        };
+        ApplyFolderScoping(albumQuery, folderIdsForSearch);
+        var albums = _library.GetItemList(albumQuery).OfType<MusicAlbum>().Select(ToAlbumWithArtist).ToList();
 
-        var songs = _library.GetItemList(new InternalItemsQuery(user)
+        var songQuery = new InternalItemsQuery(user)
         {
             SearchTerm = query,
             IncludeItemTypes = [BaseItemKind.Audio],
             Limit = songCount,
             StartIndex = songOffset,
             Recursive = true,
-        }).OfType<Audio>().Select(ToSongWithArtist).ToList();
+        };
+        ApplyFolderScoping(songQuery, folderIdsForSearch);
+        var songs = _library.GetItemList(songQuery).OfType<Audio>().Select(ToSongWithArtist).ToList();
 
         var json = SubsonicEnvelope.Ok(new()
         {
@@ -594,7 +619,7 @@ public class SubsonicController : ControllerBase
 
         if (type == "recent")
         {
-            var recentFolderIds = GetEffectiveFolderIds(auth, p.MusicFolderId);
+            var recentFolderIds = GetEffectiveFolderIds(auth, user, p.MusicFolderId);
             var folderSuffix = recentFolderIds == null ? "all" : string.Join(",", recentFolderIds.OrderBy(x => x));
             var cacheKey = $"albumListRecent:{auth.JellyfinUserId}:{folderSuffix}:{size}:{offset}";
             const long RecentTtlMs = 5L * 60 * 1000;
@@ -649,7 +674,7 @@ public class SubsonicController : ControllerBase
             query.Genres = new List<string> { p.Get("genre") ?? "" };
         }
 
-        var folderIds = GetEffectiveFolderIds(auth, p.MusicFolderId);
+        var folderIds = GetEffectiveFolderIds(auth, user, p.MusicFolderId);
         ApplyFolderScoping(query, folderIds);
 
         var albums = _library.GetItemList(query).OfType<MusicAlbum>().Select(ToAlbumWithArtist).ToList();
@@ -686,7 +711,7 @@ public class SubsonicController : ControllerBase
             query.Years = Enumerable.Range(lo, hi - lo + 1).ToArray();
         }
 
-        ApplyFolderScoping(query, GetEffectiveFolderIds(auth, p.MusicFolderId));
+        ApplyFolderScoping(query, GetEffectiveFolderIds(auth, user, p.MusicFolderId));
         var songs = _library.GetItemList(query).OfType<Audio>().Select(ToSongWithArtist).ToList();
 
         var json = SubsonicEnvelope.Ok(new() { ["randomSongs"] = new Dictionary<string, object> { ["song"] = songs } });
@@ -697,7 +722,7 @@ public class SubsonicController : ControllerBase
 
     private IActionResult GetGenres(AuthResult auth, User user, QueryParams p, string format)
     {
-        var folderIds = GetEffectiveFolderIds(auth, p.MusicFolderId);
+        var folderIds = GetEffectiveFolderIds(auth, user, p.MusicFolderId);
         var folderSuffix = folderIds == null ? "all" : string.Join(",", folderIds.OrderBy(x => x));
         var cacheKey = $"genres:{auth.JellyfinUserId}:{folderSuffix}";
         const long TtlMs = 30L * 60 * 1000;
@@ -769,7 +794,7 @@ public class SubsonicController : ControllerBase
             StartIndex = offset,
             Recursive = true,
         };
-        ApplyFolderScoping(query, GetEffectiveFolderIds(auth, p.MusicFolderId));
+        ApplyFolderScoping(query, GetEffectiveFolderIds(auth, user, p.MusicFolderId));
         var songs = _library.GetItemList(query).OfType<Audio>().Select(ToSongWithArtist).ToList();
 
         var json = SubsonicEnvelope.Ok(new() { ["songsByGenre"] = new Dictionary<string, object> { ["song"] = songs } });
@@ -1287,6 +1312,9 @@ public class SubsonicController : ControllerBase
 
     private IActionResult GetUser(User user, string format)
     {
+        // Clients (DSub etc.) hide the podcast tab unless podcastRole is set, so it means
+        // "can read podcasts" here; management endpoints are separately admin-gated.
+        var podcastRole = ResolvePodcastLibrary(user) != null;
         var userDict = new Dictionary<string, object>
         {
             ["username"] = user.Username,
@@ -1299,7 +1327,7 @@ public class SubsonicController : ControllerBase
             ["playlistRole"] = true,
             ["coverArtRole"] = false,
             ["commentRole"] = false,
-            ["podcastRole"] = false,
+            ["podcastRole"] = podcastRole,
             ["streamRole"] = user.HasPermission(PermissionKind.EnableMediaPlayback),
             ["jukeboxRole"] = false,
             ["shareRole"] = false,
@@ -1308,7 +1336,8 @@ public class SubsonicController : ControllerBase
         var json = SubsonicEnvelope.Ok(new() { ["user"] = userDict });
         return Respond(format, json, XmlBuilder.User(user.Username,
             downloadRole: user.HasPermission(PermissionKind.EnableContentDownloading),
-            streamRole: user.HasPermission(PermissionKind.EnableMediaPlayback)));
+            streamRole: user.HasPermission(PermissionKind.EnableMediaPlayback),
+            podcastRole: podcastRole));
     }
 
     // ── getScanStatus ────────────────────────────────────────────────────────
@@ -1977,7 +2006,11 @@ public class SubsonicController : ControllerBase
     private Dictionary<string, object?> ToAlbumWithArtist(MusicAlbum a) =>
         ItemMapper.ToAlbumShort(a, ResolveArtistTagId(a.AlbumArtist ?? a.AlbumArtists.FirstOrDefault()));
 
-    private List<string>? GetEffectiveFolderIds(AuthResult auth, string? clientParam)
+    // A Music-type podcast library is never part of music browsing / search / random queries.
+    private List<string>? GetEffectiveFolderIds(AuthResult auth, User user, string? clientParam) =>
+        ScopeFolderIds(_library, user, GetRequestedFolderIds(auth, clientParam), clientRequested: !string.IsNullOrEmpty(clientParam));
+
+    private List<string>? GetRequestedFolderIds(AuthResult auth, string? clientParam)
     {
         if (!string.IsNullOrEmpty(clientParam))
         {
@@ -1988,7 +2021,8 @@ public class SubsonicController : ControllerBase
                 var match = _library.GetVirtualFolders()
                     .Where(f => f.CollectionType == MediaBrowser.Model.Entities.CollectionTypeOptions.music)
                     .FirstOrDefault(f => FolderIdToInt(f.ItemId) == intId);
-                return match != null ? [match.ItemId] : null;
+                // Unknown int → nothing (falling back to "all" would ignore the client's choice)
+                return [match?.ItemId ?? NoMatchFolderId];
             }
             return [clientParam];
         }

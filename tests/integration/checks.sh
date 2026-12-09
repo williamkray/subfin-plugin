@@ -141,6 +141,74 @@ expect "owner: playlist intact" "$(api getPlaylist "$OQ" "id=$PL" | jq -r '."sub
 expect "owner: deleteShare" "$(code deleteShare "$OQ" "id=$SUID")" ok
 expect "owner: deletePlaylist" "$(code deletePlaylist "$OQ" "id=$PL")" ok
 
+echo "== podcasts"
+if [ -z "${PODCAST_LIB_ID:-}" ]; then
+  expect "podcasts disabled: getPodcasts" "$(code getPodcasts "$OQ")" 0
+  expect "podcasts disabled: owner podcastRole" "$(api getUser "$OQ" | jq -r '."subsonic-response".user.podcastRole')" false
+else
+  expect "owner: podcastRole" "$(api getUser "$OQ" | jq -r '."subsonic-response".user.podcastRole')" true
+  expect "restricted: podcastRole" "$(api getUser "$RQ" | jq -r '."subsonic-response".user.podcastRole')" false
+  expect "restricted: getPodcasts" "$(code getPodcasts "$RQ")" 0
+  PODS=$(api getPodcasts "$OQ")
+  expect "getPodcasts lists the 2 shows" "$(sr '[."subsonic-response".podcasts.channel[].title] | sort' "$PODS")" '["Broken Show","Fixture Show"]'
+  FS=$(sr '."subsonic-response".podcasts.channel[] | select(.title=="Fixture Show")' "$PODS")
+  BS=$(sr '."subsonic-response".podcasts.channel[] | select(.title=="Broken Show")' "$PODS")
+  FSID=$(jq -r .id <<< "$FS"); BSID=$(jq -r .id <<< "$BS")
+  [[ "$FSID" == pc-* ]] || { echo "podcast channel lookup failed: '$FSID'" >&2; exit 1; }
+  expect "Fixture Show url" "$(jq -r .url <<< "$FS")" https://example.invalid/fixture-show.xml
+  expect "Fixture Show status" "$(jq -r .status <<< "$FS")" completed
+  expect "Fixture Show has 2 episodes" "$(jq '.episode | length' <<< "$FS")" 2
+  expect "Fixture Show episodes newest first" "$(jq -c '[.episode[].title]' <<< "$FS")" '["Episode 2","Episode 1"]'
+  expect "episode publishDate from state file" "$(jq -r '.episode[0].publishDate' <<< "$FS")" 2026-12-04T22:35:02.000Z
+  # NOTE: Jellyfin does not populate Overview from the ffmpeg-written comment tag in this fixture, so only the type is checked
+  expect "episode description is a string" "$(jq -r '.episode[0].description | type' <<< "$FS")" string
+  EP2=$(jq -r '.episode[0].id' <<< "$FS"); EP2BARE=$(jq -r '.episode[0].streamId' <<< "$FS")
+  [[ "$EP2" == pe-* && "$EP2BARE" =~ ^[0-9a-f]{32}$ ]] || { echo "podcast episode lookup failed: '$EP2' '$EP2BARE'" >&2; exit 1; }
+  expect "episode type" "$(jq -r '.episode[0].type' <<< "$FS")" podcast
+  expect "episode mediaType" "$(jq -r '.episode[0].mediaType' <<< "$FS")" song
+  expect "episode channelId" "$(jq -r '.episode[0].channelId' <<< "$FS")" "$FSID"
+  expect "Broken Show status" "$(jq -r .status <<< "$BS")" error
+  expect "Broken Show errorMessage" "$(jq -r '(.errorMessage // "") != ""' <<< "$BS")" true
+  expect "Broken Show still lists its episode" "$(jq '.episode | length' <<< "$BS")" 1
+  expect "includeEpisodes=false omits episodes" "$(api getPodcasts "$OQ" "includeEpisodes=false" | jq -r '[."subsonic-response".podcasts.channel[] | has("episode")] | any')" false
+  expect "getPodcasts id filter" "$(api getPodcasts "$OQ" "id=$FSID" | jq -c '[."subsonic-response".podcasts.channel[].title]')" '["Fixture Show"]'
+  expect "getPodcasts unknown id" "$(code getPodcasts "$OQ" "id=pc-00000000000000000000000000000000")" 70
+  expect "getNewestPodcasts count=2" "$(api getNewestPodcasts "$OQ" "count=2" | jq '."subsonic-response".newestPodcasts.episode | length')" 2
+  # Broken Show has no state file, so its episode falls back to DateCreated (= newest); compare only Fixture Show's relative order
+  expect "getNewestPodcasts orders Fixture Show newest first" "$(api getNewestPodcasts "$OQ" "count=10" | jq -c '[."subsonic-response".newestPodcasts.episode[].title | select(startswith("Episode"))]')" '["Episode 2","Episode 1"]'
+  expect "getPodcastEpisode pe- id" "$(api getPodcastEpisode "$OQ" "id=$EP2" | jq -r '."subsonic-response".podcastEpisode.title')" "Episode 2"
+  expect "getPodcastEpisode bare id" "$(api getPodcastEpisode "$OQ" "id=$EP2BARE" | jq -r '."subsonic-response".podcastEpisode.title')" "Episode 2"
+  expect "getPodcastEpisode unknown id" "$(code getPodcastEpisode "$OQ" "id=pe-00000000000000000000000000000000")" 70
+  PST=$(http "$R/stream.view?$OQ&id=$EP2&format=raw")
+  expect "stream pe- id" "$([[ "$PST" == 200 || "$PST" == 206 ]] && echo yes || echo "$PST")" yes
+  expect "download pe- id" "$(http "$R/download.view?$OQ&id=$EP2")" 200
+  expect "getCoverArt pc- id (redirect, not 404)" "$(http "$R/getCoverArt.view?$OQ&id=$FSID")" 302
+  expect "refreshPodcasts owner (no provider task)" "$(code refreshPodcasts "$OQ")" 0
+  expect "refreshPodcasts restricted (non-admin)" "$(code refreshPodcasts "$RQ")" 50
+  expect "extensions list getPodcastEpisode" \
+    "$(api getOpenSubsonicExtensions "$OQ" | jq -r '[."subsonic-response".openSubsonicExtensions[].name] | index("getPodcastEpisode") != null')" true
+  SH2=$(api createShare "$OQ" "id=$SONG1")
+  SU2=$(sr '."subsonic-response".shares.share[0].url' "$SH2" | tr -d '"'); SID2=$(sr '."subsonic-response".shares.share[0].id' "$SH2" | tr -d '"')
+  SQ2="u=share_$SID2&p=${SU2#*secret=}&v=1.16.1&c=it&f=json"
+  expect "getPodcasts denied for share login" "$(code getPodcasts "$SQ2")" 50
+  api deleteShare "$OQ" "id=$SID2" >/dev/null
+
+  echo "== podcast library is hidden from music browsing"
+  expect "getMusicFolders excludes podcasts" "$(api getMusicFolders "$OQ" | jq -r '[."subsonic-response".musicFolders.musicFolder[].name] | index("podcasts") == null')" true
+  expect "getAlbumList2 excludes the show" "$(api getAlbumList2 "$OQ" "type=alphabeticalByName&size=500" | jq -r '[."subsonic-response".albumList2.album[]?.name] | index("Fixture Show") == null')" true
+  expect "getArtists excludes podcast hosts" "$(api getArtists "$OQ" | jq -r '[."subsonic-response".artists.index[]?.artist[]?.name] | any(. == "Fixture Host")')" false
+  # Excluding the podcast library makes the scope an explicit AncestorIds list, which bypasses
+  # Jellyfin's own per-user library filter — it must still honour the user's library access
+  expect "restricted: getAlbumList2 still hides lib2" "$(api getAlbumList2 "$RQ" "type=alphabeticalByName&size=500" | jq -r '[."subsonic-response".albumList2.album[]?.name] | index("Other Album") == null')" true
+  expect "restricted: search3 still hides lib2" "$(api search3 "$RQ" "query=Other" | jq -c '."subsonic-response".searchResult3 | [(.album // [])[].name, (.song // [])[].title]')" '[]'
+  expect "restricted: getRandomSongs still hides lib2" "$(api getRandomSongs "$RQ" "size=500" | jq -r '[."subsonic-response".randomSongs.song[]?.album] | index("Other Album") == null')" true
+  expect "restricted: lib2 musicFolderId returns nothing" "$(api getAlbumList2 "$RQ" "type=alphabeticalByName&musicFolderId=$LIB2_ID" | jq '[."subsonic-response".albumList2.album[]?] | length')" 0
+  SS=$(api search3 "$OQ" "query=Fixture%20Show")
+  expect "search3 finds no podcast album/song" "$(jq -r '(."subsonic-response".searchResult3.album // []) + (."subsonic-response".searchResult3.song // []) | map(select(.album == "Fixture Show" or .name == "Fixture Show")) | length' <<< "$SS")" 0
+  expect "getRandomSongs genre=Podcast empty" "$(api getRandomSongs "$OQ" "size=500&genre=Podcast" | jq '[."subsonic-response".randomSongs.song // [] | .[]] | length')" 0
+  expect "getSongsByGenre Podcast empty" "$(api getSongsByGenre "$OQ" "genre=Podcast" | jq '[."subsonic-response".songsByGenre.song // [] | .[]] | length')" 0
+fi
+
 echo ""
 echo "[checks] $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

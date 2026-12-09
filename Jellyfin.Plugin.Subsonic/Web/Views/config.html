@@ -35,6 +35,15 @@
             <div class="fieldDescription checkboxFieldDescription">Log all incoming Subsonic REST requests.</div>
           </div>
 
+          <div class="selectContainer">
+            <label class="selectLabel" for="podcastLibraryId">Podcast library</label>
+            <select id="podcastLibraryId" class="emby-select-withcolor emby-select">
+              <option value="">(disabled)</option>
+            </select>
+            <div class="fieldDescription">Library a podcast plugin (e.g. JellyPodcast) downloads shows into, one folder per show. Served to Subsonic clients through the podcast endpoints. Jellyfin 12.x only.</div>
+            <div class="fieldDescription"><b>Use a Books library (recommended).</b> Jellyfin keeps the playback position of episodes in a Books library, so they resume where you left off. In a Music library, Jellyfin discards the position and marks an episode played as soon as playback stops partway; with the podcast plugin's "auto-delete played episodes" option on, unfinished episodes can then be deleted. A Music library chosen here is hidden from music browsing.</div>
+          </div>
+
           <div>
             <button is="emby-button" type="submit" class="raised button-submit block emby-button">
               <span>Save</span>
@@ -47,14 +56,43 @@
 
           document.addEventListener('pagebeforeshow', function () {
             Dashboard.showLoadingMsg();
-            ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+            Promise.all([
+              ApiClient.getPluginConfiguration(pluginId),
+              ApiClient.getJSON(ApiClient.getUrl('Library/VirtualFolders')).catch(function () { return []; })
+            ]).then(function (res) {
+              var config = res[0], folders = res[1] || [];
               document.getElementById('lastFmApiKeyStatus').textContent = config.LastFmApiKey ? 'API key is configured.' : 'No API key saved.';
               document.getElementById('sharingEnabled').checked = config.SharingEnabled !== false;
               document.getElementById('logRestRequests').checked = !!config.LogRestRequests;
+
+              var sel = document.getElementById('podcastLibraryId');
+              while (sel.options.length > 1) sel.remove(1);
+              var current = (config.PodcastLibraryId || '').replace(/-/g, '').toLowerCase();
+              folders.forEach(function (f) {
+                var opt = document.createElement('option');
+                opt.value = f.ItemId;
+                opt.textContent = f.Name + (f.CollectionType ? ' (' + f.CollectionType + ')' : '');
+                sel.appendChild(opt);
+              });
+              // Keep a saved id that no longer matches a library visible so saving doesn't silently drop it
+              if (current && !folders.some(function (f) { return (f.ItemId || '').replace(/-/g, '').toLowerCase() === current; })) {
+                var missing = document.createElement('option');
+                missing.value = config.PodcastLibraryId;
+                missing.textContent = config.PodcastLibraryId + ' (not found)';
+                sel.appendChild(missing);
+              }
+              Array.prototype.forEach.call(sel.options, function (o) {
+                if (o.value && o.value.replace(/-/g, '').toLowerCase() === current) sel.value = o.value;
+              });
+              if (!current) sel.value = '';
               Dashboard.hideLoadingMsg();
             });
 
-            document.getElementById('SubsonicConfigForm').addEventListener('submit', function (e) {
+            // pagebeforeshow fires on every visit; bind the submit handler only once
+            var form = document.getElementById('SubsonicConfigForm');
+            if (form.dataset.bound) return;
+            form.dataset.bound = '1';
+            form.addEventListener('submit', function (e) {
               e.preventDefault();
               Dashboard.showLoadingMsg();
               ApiClient.getPluginConfiguration(pluginId).then(function (config) {
@@ -62,6 +100,7 @@
                 if (newKey) config.LastFmApiKey = newKey;
                 config.SharingEnabled = document.getElementById('sharingEnabled').checked;
                 config.LogRestRequests = document.getElementById('logRestRequests').checked;
+                config.PodcastLibraryId = document.getElementById('podcastLibraryId').value;
                 ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
                   Dashboard.processPluginConfigurationUpdateResult(result);
                 });

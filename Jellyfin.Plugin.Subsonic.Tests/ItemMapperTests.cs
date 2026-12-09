@@ -11,6 +11,8 @@ public class ItemMapperTests
     [InlineData("ar-abc123", "abc123")]
     [InlineData("al-def456", "def456")]
     [InlineData("pl-xyz789", "xyz789")]
+    [InlineData("pc-chan1", "chan1")]
+    [InlineData("pe-ep1", "ep1")]
     [InlineData("rawguid", "rawguid")]
     [InlineData("AR-UPPERCASE", "UPPERCASE")]
     public void StripPrefix_RemovesPrefixes(string input, string expected)

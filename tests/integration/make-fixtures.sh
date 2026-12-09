@@ -8,6 +8,8 @@
 #   lib1/Loose Track N.mp3                                 loose files (no album), embedded cover
 #   lib1/Format Artist/M4A Album/01 - M4A Track 1.m4a      AAC in MP4 (Container is a format list, GH #8)
 #   lib2/Other Artist/Other Album/0N - ...mp3              second library (access-restriction tests)
+#   podcasts/Fixture Show/0N - Episode N.mp3              podcast show: 2 episodes + valid .podcast_state.json
+#   podcasts/Broken Show/01 - Broken Episode.mp3           podcast show: 1 episode + corrupt .podcast_state.json
 #
 # Requires ffmpeg. Tracks are short sine tones with ID3 tags (MP4 tags for .m4a).
 set -euo pipefail
@@ -18,6 +20,8 @@ COVER="$OUT/.cover.png"
 ffmpeg -v error -y -f lavfi -i "color=c=steelblue:s=300x300" -frames:v 1 "$COVER"
 
 # track <path> <artist> <album> <title> <track> <disc> <freq> [cover]
+# EXTRA_META (array, optional) adds more "-metadata k=v" args, e.g. genre/comment for podcast episodes.
+EXTRA_META=()
 track() {
   local path="$1" artist="$2" album="$3" title="$4" trackno="$5" disc="$6" freq="$7" cover="${8:-}"
   mkdir -p "$(dirname "$path")"
@@ -33,6 +37,7 @@ track() {
          -metadata title="$title" -metadata track="$trackno")
   [ -n "$album" ] && args+=(-metadata album="$album")
   [ -n "$disc" ] && args+=(-metadata disc="$disc")
+  args+=("${EXTRA_META[@]}")
   ffmpeg "${args[@]}" "$path"
 }
 
@@ -52,6 +57,23 @@ track "$OUT/lib1/Format Artist/M4A Album/01 - M4A Track 1.m4a" "Format Artist" "
 for n in 1 2; do
   track "$OUT/lib2/Other Artist/Other Album/0$n - Other $n.mp3" "Other Artist" "Other Album" "Other $n" "$n" "" $((700 + n * 20))
 done
+
+# Podcast library: provider-style folders of tagged episodes plus a .podcast_state.json per show
+EXTRA_META=(-metadata genre=Podcast)
+EXTRA_META+=(-metadata "comment=Show notes for episode one")
+track "$OUT/podcasts/Fixture Show/01 - Episode 1.mp3" "Fixture Host" "Fixture Show" "Episode 1" 1 "" 500
+EXTRA_META=(-metadata genre=Podcast -metadata "comment=Show notes for episode two")
+track "$OUT/podcasts/Fixture Show/02 - Episode 2.mp3" "Fixture Host" "Fixture Show" "Episode 2" 2 "" 520
+cat > "$OUT/podcasts/Fixture Show/.podcast_state.json" <<'JSON'
+{"FeedId":"fixture-feed","FeedUrl":"https://example.invalid/fixture-show.xml","Episodes":{
+"guid-ep-1":{"Guid":"guid-ep-1","FileName":"01 - Episode 1.mp3","PubDate":"2026-11-01T10:00:00+00:00","DownloadedAtUtc":"2026-12-01T00:00:00+00:00","PlayedByUsersUtc":{}},
+"guid-ep-2":{"Guid":"guid-ep-2","FileName":"02 - Episode 2.mp3","PubDate":"2026-12-04T22:35:02+00:00","DownloadedAtUtc":"2026-12-05T00:00:00+00:00","PlayedByUsersUtc":{}}},
+"DismissedEpisodes":{}}
+JSON
+EXTRA_META=(-metadata genre=Podcast -metadata "comment=Broken notes")
+track "$OUT/podcasts/Broken Show/01 - Broken Episode.mp3" "Broken Host" "Broken Show" "Broken Episode" 1 "" 540
+printf '{not json' > "$OUT/podcasts/Broken Show/.podcast_state.json"
+EXTRA_META=()
 rm -f "$COVER"
 echo "fixtures written to $OUT"
 find "$OUT" -name '*.mp3' -o -name '*.m4a' | sort

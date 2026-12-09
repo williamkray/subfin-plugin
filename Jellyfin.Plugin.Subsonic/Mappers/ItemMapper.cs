@@ -60,6 +60,8 @@ public static class ItemMapper
         id.StartsWith("ar-", StringComparison.OrdinalIgnoreCase) ? id[3..] :
         id.StartsWith("al-", StringComparison.OrdinalIgnoreCase) ? id[3..] :
         id.StartsWith("pl-", StringComparison.OrdinalIgnoreCase) ? id[3..] :
+        id.StartsWith("pc-", StringComparison.OrdinalIgnoreCase) ? id[3..] :   // podcast channel
+        id.StartsWith("pe-", StringComparison.OrdinalIgnoreCase) ? id[3..] :   // podcast episode
         id;
 
     // ── Artist ───────────────────────────────────────────────────────────────

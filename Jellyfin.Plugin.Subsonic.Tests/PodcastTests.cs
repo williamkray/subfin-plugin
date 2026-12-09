@@ -1,0 +1,301 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Xml.Linq;
+using Jellyfin.Plugin.Subsonic.Mappers;
+using Jellyfin.Plugin.Subsonic.Response;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Audio;
+using Xunit;
+
+namespace Jellyfin.Plugin.Subsonic.Tests;
+
+public class PodcastTests : IDisposable
+{
+    private static readonly XNamespace Ns = "http://subsonic.org/restapi";
+    private readonly List<string> _temps = new();
+
+    public PodcastTests() => PodcastStateCache.Clear();
+
+    public void Dispose()
+    {
+        foreach (var d in _temps)
+        {
+            try { Directory.Delete(d, true); } catch { }
+        }
+    }
+
+    private string TempDir()
+    {
+        var d = Path.Combine(Path.GetTempPath(), "subfin-pod-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(d);
+        _temps.Add(d);
+        return d;
+    }
+
+    private const string FullJson = """
+    { "FeedId": "feed1", "FeedUrl": "https://example.com/feed.xml", "Extra": 5,
+      "Episodes": {
+        "g1": { "Guid": "g1", "FileName": "2026-12-04 - Title.mp3", "PubDate": "2026-12-04T22:35:02+02:00",
+                "DownloadedAtUtc": "2026-12-05T00:00:00Z", "PlayedByUsersUtc": {}, "Unknown": [1,2] }
+      },
+      "DismissedEpisodes": { "g2": { "Guid": "g2", "Reason": "UserDeleted", "DismissedAtUtc": "2026-12-05T00:00:00Z" } } }
+    """;
+
+    // ── Parse ──
+
+    [Fact]
+    public void Parse_ValidFull()
+    {
+        var s = PodcastState.Parse(FullJson);
+        Assert.True(s.Ok);
+        Assert.Equal("feed1", s.FeedId);
+        Assert.Equal("https://example.com/feed.xml", s.FeedUrl);
+        var e = s.FindEpisode("2026-12-04 - Title.mp3");
+        Assert.NotNull(e);
+        Assert.Equal("g1", e!.Guid);
+        Assert.Equal(new DateTime(2026, 12, 4, 20, 35, 2, DateTimeKind.Utc), e.PubDateUtc);
+        Assert.Equal(DateTimeKind.Utc, e.PubDateUtc!.Value.Kind);
+    }
+
+    [Fact]
+    public void FindEpisode_MatchesFileNameOfFullPath_CaseInsensitive()
+    {
+        var s = PodcastState.Parse(FullJson);
+        Assert.NotNull(s.FindEpisode("/media/pods/Show/2026-12-04 - TITLE.MP3"));
+        Assert.Null(s.FindEpisode("/media/pods/Show/other.mp3"));
+        Assert.Null(s.FindEpisode(null));
+        Assert.Null(s.FindEpisode(""));
+    }
+
+    [Fact]
+    public void Parse_EmptyObject_OkNoEpisodes()
+    {
+        var s = PodcastState.Parse("{}");
+        Assert.True(s.Ok);
+        Assert.Empty(s.EpisodesByFileName);
+        Assert.Null(s.FeedUrl);
+    }
+
+    [Fact]
+    public void Parse_WrongTypes_AreSkipped()
+    {
+        var s = PodcastState.Parse("""
+        { "FeedUrl": 5, "Episodes": { "a": "str", "b": { "FileName": 7 }, "c": { "FileName": "c.mp3", "PubDate": "garbage" } } }
+        """);
+        Assert.True(s.Ok);
+        Assert.Null(s.FeedUrl);
+        Assert.Single(s.EpisodesByFileName);
+        Assert.Null(s.FindEpisode("c.mp3")!.PubDateUtc);
+
+        var s2 = PodcastState.Parse("""{ "Episodes": [1,2] }""");
+        Assert.True(s2.Ok);
+        Assert.Empty(s2.EpisodesByFileName);
+    }
+
+    [Fact]
+    public void Parse_DefaultPubDate_IsNull()
+    {
+        var s = PodcastState.Parse("""{ "Episodes": { "a": { "FileName": "a.mp3", "PubDate": "0001-01-01T00:00:00" } } }""");
+        Assert.Null(s.FindEpisode("a.mp3")!.PubDateUtc);
+    }
+
+    [Fact]
+    public void Parse_MissingGuid_FallsBackToKey()
+    {
+        var s = PodcastState.Parse("""{ "Episodes": { "the-key": { "FileName": "a.mp3" } } }""");
+        Assert.Equal("the-key", s.FindEpisode("a.mp3")!.Guid);
+    }
+
+    [Theory]
+    [InlineData("{ not json")]
+    [InlineData("")]
+    [InlineData("[]")]
+    [InlineData("\"str\"")]
+    public void Parse_Invalid_NotOk(string json)
+    {
+        var s = PodcastState.Parse(json);
+        Assert.False(s.Ok);
+        Assert.False(string.IsNullOrEmpty(s.Error));
+    }
+
+    [Fact]
+    public void Parse_LowercaseProperties()
+    {
+        var s = PodcastState.Parse("""{ "feedUrl": "https://x/y", "episodes": { "g": { "guid": "gg", "fileName": "a.mp3", "pubDate": "2026-01-02T03:04:05Z" } } }""");
+        Assert.Equal("https://x/y", s.FeedUrl);
+        Assert.Equal("gg", s.FindEpisode("a.mp3")!.Guid);
+        Assert.NotNull(s.FindEpisode("a.mp3")!.PubDateUtc);
+    }
+
+    // ── Cache ──
+
+    [Fact]
+    public void Cache_MissingFile_NotOk()
+    {
+        var s = PodcastStateCache.LoadForFolder(TempDir());
+        Assert.False(s.Ok);
+        Assert.False(string.IsNullOrEmpty(s.Error));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void Cache_NullOrEmptyPath_NotOk(string? path)
+    {
+        Assert.False(PodcastStateCache.LoadForFolder(path).Ok);
+    }
+
+    [Fact]
+    public void Cache_ValidFile_Parsed_AndRewriteReloads()
+    {
+        var dir = TempDir();
+        var file = Path.Combine(dir, PodcastState.FileName);
+        File.WriteAllText(file, FullJson);
+        var s1 = PodcastStateCache.LoadForFolder(dir);
+        Assert.True(s1.Ok);
+        Assert.Equal("feed1", s1.FeedId);
+        Assert.Same(s1, PodcastStateCache.LoadForFolder(dir));
+
+        File.WriteAllText(file, """{ "FeedId": "second-feed-with-longer-content", "FeedUrl": "https://other" }""");
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(5));
+        var s2 = PodcastStateCache.LoadForFolder(dir);
+        Assert.Equal("second-feed-with-longer-content", s2.FeedId);
+    }
+
+    [Fact]
+    public void Cache_Corrupt_NotOk_NoThrow()
+    {
+        var dir = TempDir();
+        File.WriteAllText(Path.Combine(dir, PodcastState.FileName), "{{{ corrupt");
+        var s = PodcastStateCache.LoadForFolder(dir);
+        Assert.False(s.Ok);
+        Assert.False(string.IsNullOrEmpty(s.Error));
+    }
+
+    // ── FormatDate ──
+
+    [Fact]
+    public void FormatDate_AllKinds()
+    {
+        const string expected = "2026-12-04T10:20:30.000Z";
+        Assert.Equal(expected, PodcastMapper.FormatDate(new DateTime(2026, 12, 4, 10, 20, 30, DateTimeKind.Utc)));
+        Assert.Equal(expected, PodcastMapper.FormatDate(new DateTime(2026, 12, 4, 10, 20, 30, DateTimeKind.Unspecified)));
+        var local = new DateTime(2026, 12, 4, 10, 20, 30, DateTimeKind.Utc).ToLocalTime();
+        Assert.Equal(DateTimeKind.Local, local.Kind);
+        Assert.Equal(expected, PodcastMapper.FormatDate(local));
+    }
+
+    // ── ToChannel ──
+
+    [Fact]
+    public void ToChannel_Ok()
+    {
+        var id = Guid.NewGuid();
+        var folder = new Folder { Id = id, Name = "My Show" };
+        var d = PodcastMapper.ToChannel(folder, PodcastState.Parse(FullJson), null);
+        Assert.Equal("pc-" + id.ToString("N"), d["id"]);
+        Assert.Equal("pc-" + id.ToString("N"), d["coverArt"]);
+        Assert.Equal("https://example.com/feed.xml", d["url"]);
+        Assert.Equal("My Show", d["title"]);
+        Assert.Equal("completed", d["status"]);
+        Assert.False(d.ContainsKey("errorMessage"));
+        Assert.False(d.ContainsKey("episode"));
+    }
+
+    [Fact]
+    public void ToChannel_Error_AndEpisodes()
+    {
+        var folder = new Folder { Id = Guid.NewGuid(), Name = "Show" };
+        var list = new List<Dictionary<string, object?>>();
+        var d = PodcastMapper.ToChannel(folder, PodcastState.Missing, list);
+        Assert.Equal("error", d["status"]);
+        Assert.Equal("", d["url"]);
+        Assert.Equal(PodcastState.Missing.Error, d["errorMessage"]);
+        Assert.Same(list, d["episode"]);
+    }
+
+    // ── ToEpisode / PublishDate ──
+
+    // ToEpisode is not tested: ItemMapper.ToSong calls BaseItem.GetMediaStreams(), which needs
+    // Jellyfin static services (NullReferenceException without a running server).
+
+    [Fact]
+    public void PublishDate_FallsBackToDateCreated()
+    {
+        var created = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var item = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/unknown.mp3", DateCreated = created };
+        Assert.Equal(created, PodcastMapper.PublishDate(item, PodcastState.Parse(FullJson)));
+        Assert.Equal(created, PodcastMapper.PublishDate(item, PodcastState.Missing));
+    }
+
+    [Fact]
+    public void PublishDate_UsesStateFileDate()
+    {
+        var item = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/2026-12-04 - Title.mp3", DateCreated = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
+        Assert.Equal(new DateTime(2026, 12, 4, 20, 35, 2, DateTimeKind.Utc), PodcastMapper.PublishDate(item, PodcastState.Parse(FullJson)));
+    }
+
+    // ── XmlBuilder ──
+
+    private static Dictionary<string, object?> Ep(string id) => new()
+    {
+        ["id"] = id, ["title"] = "T", ["status"] = "completed", ["isDir"] = false,
+    };
+
+    [Fact]
+    public void Xml_Podcasts_AttributeStyleWithNestedEpisodes()
+    {
+        var chans = new List<Dictionary<string, object?>>
+        {
+            new() { ["id"] = "pc-1", ["url"] = "https://x", ["title"] = "Show", ["status"] = "completed",
+                    ["episode"] = new List<Dictionary<string, object?>> { Ep("pe-1"), Ep("pe-2") } },
+        };
+        var doc = XDocument.Parse(XmlBuilder.Podcasts(chans));
+        var ch = doc.Root!.Element(Ns + "podcasts")!.Element(Ns + "channel")!;
+        Assert.Equal("pc-1", (string?)ch.Attribute("id"));
+        Assert.Equal("Show", (string?)ch.Attribute("title"));
+        Assert.Null(ch.Attribute("episode"));
+        var eps = ch.Elements(Ns + "episode").ToList();
+        Assert.Equal(2, eps.Count);
+        Assert.Equal("pe-1", (string?)eps[0].Attribute("id"));
+        Assert.Empty(eps[0].Elements());
+    }
+
+    [Fact]
+    public void Xml_NewestPodcasts()
+    {
+        var doc = XDocument.Parse(XmlBuilder.NewestPodcasts(new() { Ep("pe-1") }));
+        var e = doc.Root!.Element(Ns + "newestPodcasts")!.Element(Ns + "episode")!;
+        Assert.Equal("pe-1", (string?)e.Attribute("id"));
+    }
+
+    [Fact]
+    public void Xml_PodcastEpisode()
+    {
+        var doc = XDocument.Parse(XmlBuilder.PodcastEpisode(Ep("pe-9")));
+        var e = doc.Root!.Element(Ns + "podcastEpisode")!;
+        Assert.Equal("pe-9", (string?)e.Attribute("id"));
+    }
+
+    [Fact]
+    public void Xml_User_PodcastRole()
+    {
+        var on = XDocument.Parse(XmlBuilder.User("bob", podcastRole: true)).Root!.Element(Ns + "user")!;
+        Assert.Equal("true", (string?)on.Attribute("podcastRole"));
+        var off = XDocument.Parse(XmlBuilder.User("bob")).Root!.Element(Ns + "user")!;
+        Assert.Equal("false", (string?)off.Attribute("podcastRole"));
+    }
+
+    [Fact]
+    public void Xml_OpenSubsonicExtensions_Default()
+    {
+        var doc = XDocument.Parse(XmlBuilder.OpenSubsonicExtensions());
+        var names = doc.Root!.Element(Ns + "openSubsonicExtensions")!.Elements(Ns + "extension")
+            .Select(x => (string?)x.Attribute("name")).ToList();
+        Assert.Contains("template", names);
+        Assert.Contains("transcodeOffset", names);
+        Assert.Contains("songLyrics", names);
+    }
+}
