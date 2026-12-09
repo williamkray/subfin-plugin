@@ -60,6 +60,10 @@ for lib in lib1 lib2; do
     -H 'Content-Type: application/json' \
     -d "{\"LibraryOptions\":{\"PathInfos\":[{\"Path\":\"/media/$lib\"}]}}" >/dev/null
 done
+# Books library: resumable items (AudioBook) for the bookmark / resume checks
+curl -sf -X POST "$J/Library/VirtualFolders?name=books&collectionType=books&refreshLibrary=false" -H "$AH" \
+  -H 'Content-Type: application/json' \
+  -d '{"LibraryOptions":{"PathInfos":[{"Path":"/media/books"}]}}' >/dev/null
 PODCASTS=false; EXPECT=12   # 10 tracks in lib1 + 2 in lib2
 case "$ABI" in 12.*) PODCASTS=true; EXPECT=18   # + 6 podcast episodes
   curl -sf -X POST "$J/Library/VirtualFolders?name=podcasts&collectionType=music&refreshLibrary=false" -H "$AH" \
@@ -80,6 +84,12 @@ for _ in $(seq 1 60); do
   [ "$missing" = 0 ] && break; sleep 2
 done
 [ "$missing" = 0 ] || { echo "tag extraction incomplete ($missing tracks without tags)" >&2; exit 1; }
+# ...and for the audiobook, with its duration probed (Jellyfin's resume rules need RunTimeTicks)
+for _ in $(seq 1 60); do
+  rt=$(curl -s "$J/Items?Recursive=true&IncludeItemTypes=AudioBook" -H "$AH" | jq -r '[.Items[] | select((.RunTimeTicks // 0) > 0)] | length')
+  [ "$rt" -ge 1 ] && break; sleep 2
+done
+[ "${rt:-0}" -ge 1 ] || { echo "audiobook not scanned" >&2; exit 1; }
 
 LIBS=$(curl -sf "$J/Library/VirtualFolders" -H "$AH")
 LIB1_ID=$(echo "$LIBS" | jq -r '.[] | select(.Name=="lib1") | .ItemId')

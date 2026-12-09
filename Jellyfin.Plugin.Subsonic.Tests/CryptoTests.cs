@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.Subsonic.Tests;
 
+[Collection("GlobalStoreAndCrypto")]   // Crypto.SetSalt / SubsonicStore.Initialize are process-wide
 public class CryptoTests
 {
     private static string TestSalt() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));

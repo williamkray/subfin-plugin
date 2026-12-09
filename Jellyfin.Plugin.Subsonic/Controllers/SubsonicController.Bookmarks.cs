@@ -10,6 +10,7 @@ using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Subsonic.Auth;
 using Jellyfin.Plugin.Subsonic.Mappers;
 using Jellyfin.Plugin.Subsonic.Response;
+using Jellyfin.Plugin.Subsonic.Store;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Model.Entities;
@@ -127,7 +128,8 @@ public partial class SubsonicController
         // Podcast episodes are returned as episodes (pe- id, type podcast, streamId) so clients
         // match them with the episode ids they bookmarked and play them as podcasts.
         var lib = items.Count > 0 ? ResolvePodcastLibrary(user) : null;
-        var bookmarks = new List<Dictionary<string, object?>>();
+        var stamps = items.Count > 0 ? SubsonicStore.GetResumeStamps(user.Id) : [];
+        var bookmarks = new List<(DateTime Changed, Dictionary<string, object?> Bookmark)>();
         foreach (var item in items)
         {
             var data = _userData.GetUserData(user, item);
@@ -144,19 +146,34 @@ public partial class SubsonicController
                 entry.Remove("albumId");
                 entry["bookmarkPosition"] = data.PlaybackPositionTicks / 10_000L;
             }
-            var changed = PodcastMapper.FormatDate(data.LastPlayedDate ?? item.DateCreated);
-            bookmarks.Add(new Dictionary<string, object?>
+            // When the position last changed, from any client (ResumeTracker); positions saved
+            // before Subfin recorded them fall back to Jellyfin's last-played date
+            DateTime created, changed;
+            var fallback = data.LastPlayedDate ?? item.DateCreated;
+            if (!stamps.TryGetValue(item.Id, out var st))
+                created = changed = fallback;
+            else if (st.PositionTicks == data.PlaybackPositionTicks)
+                (created, changed) = (st.CreatedUtc, st.ChangedUtc);
+            else
+            {
+                // The current position was not recorded (a save racing this request, or a change
+                // made while untracked): it is newer than the stamp, so never report an older time
+                created = st.CreatedUtc;
+                changed = st.ChangedUtc > fallback.ToUniversalTime() ? st.ChangedUtc : fallback;
+            }
+            bookmarks.Add((changed, new Dictionary<string, object?>
             {
                 ["position"] = data.PlaybackPositionTicks / 10_000L,
                 ["username"] = user.Username,
                 ["comment"] = "",
-                ["created"] = changed,
-                ["changed"] = changed,
+                ["created"] = PodcastMapper.FormatDate(created),
+                ["changed"] = PodcastMapper.FormatDate(changed),
                 ["entry"] = entry,
-            });
+            }));
         }
+        var ordered = bookmarks.OrderByDescending(b => b.Changed).Select(b => b.Bookmark).ToList();
 
-        var json = SubsonicEnvelope.Ok(new() { ["bookmarks"] = new Dictionary<string, object> { ["bookmark"] = bookmarks } });
-        return Respond(format, json, XmlBuilder.Bookmarks(bookmarks));
+        var json = SubsonicEnvelope.Ok(new() { ["bookmarks"] = new Dictionary<string, object> { ["bookmark"] = ordered } });
+        return Respond(format, json, XmlBuilder.Bookmarks(ordered));
     }
 }

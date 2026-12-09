@@ -1,4 +1,5 @@
 using Jellyfin.Plugin.Subsonic.Auth;
+using Jellyfin.Plugin.Subsonic.Playback;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,5 +12,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddSingleton<SubsonicAuth>();
+        serviceCollection.AddHostedService<ResumeTracker>();
     }
 }

@@ -8,6 +8,7 @@
 #   lib1/Loose Track N.mp3                                 loose files (no album), embedded cover
 #   lib1/Format Artist/M4A Album/01 - M4A Track 1.m4a      AAC in MP4 (Container is a format list, GH #8)
 #   lib2/Other Artist/Other Album/0N - ...mp3              second library (access-restriction tests)
+#   books/Fixture Book/Fixture Book.mp3                    12-min audiobook (Books library: resumable AudioBook)
 #   podcasts/Fixture Show/0N - Episode N.mp3              podcast show: 2 episodes + valid .podcast_state.json
 #   podcasts/Broken Show/01 - Broken Episode.mp3           podcast show: 1 episode + corrupt .podcast_state.json
 #   podcasts/Plain Show/<yyyy-mm-dd> - Plain X.mp3         show from an external downloader: no state file,
@@ -75,6 +76,12 @@ JSON
 EXTRA_META=(-metadata genre=Podcast -metadata "comment=Broken notes")
 track "$OUT/podcasts/Broken Show/01 - Broken Episode.mp3" "Broken Host" "Broken Show" "Broken Episode" 1 "" 540
 printf '{not json' > "$OUT/podcasts/Broken Show/.podcast_state.json"
+# Audiobook long enough for Jellyfin's resume rules (positions kept between 5 min in and 5 min
+# before the end); 8 kbps mono silence keeps it under 1 MB
+mkdir -p "$OUT/books/Fixture Book"
+ffmpeg -v error -y -f lavfi -i "anullsrc=r=8000:cl=mono" -t 720 -c:a libmp3lame -b:a 8k -id3v2_version 3 \
+  -metadata artist="Fixture Author" -metadata album="Fixture Book" -metadata title="Fixture Book" -metadata track=1 \
+  "$OUT/books/Fixture Book/Fixture Book.mp3"
 # Downloaded by something other than JellyPodcast: no .podcast_state.json
 EXTRA_META=(-metadata genre=Podcast)
 track "$OUT/podcasts/Plain Show/2026-11-02 - Plain A.mp3" "Plain Host" "Plain Show" "Plain A" 1 "" 560

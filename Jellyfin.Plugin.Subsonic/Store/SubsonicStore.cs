@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -73,9 +74,16 @@ public static class SubsonicStore
         using var purge = _db.CreateCommand();
         purge.CommandText = "DELETE FROM shares WHERE linked_device_id NOT IN (SELECT id FROM linked_devices)";
         purge.ExecuteNonQuery();
+
+        // Cleared resume positions only matter until the next startup (created_at reset logic)
+        using var purgeResume = _db.CreateCommand();
+        purgeResume.CommandText = "DELETE FROM resume_positions WHERE position_ticks = 0";
+        purgeResume.ExecuteNonQuery();
     }
 
     private static SqliteConnection Db => _db ?? throw new InvalidOperationException("Store not initialized");
+
+    public static bool IsInitialized => _db != null;
 
     private static void RunSchema()
     {
@@ -383,6 +391,55 @@ public static class SubsonicStore
             cmd.Parameters.AddWithValue("@u", username);
             cmd.ExecuteNonQuery();
         }
+    }
+
+    // ── Resume positions (bookmark timestamps) ──────────────────────────────
+
+    /// <summary>
+    /// Records a user's resume position for an item. Only a change of position moves
+    /// <c>changed_at</c> (a paused player re-reporting the same position does not); <c>created_at</c>
+    /// is reset when a position appears after none (first save, or after played / cleared).
+    /// </summary>
+    public static void RecordResumePosition(Guid userId, Guid itemId, long positionTicks, DateTime nowUtc)
+    {
+        lock (_lock)
+        {
+            using var cmd = Db.CreateCommand();
+            cmd.CommandText = @"
+                INSERT INTO resume_positions (jellyfin_user_id, item_id, position_ticks, created_at, changed_at)
+                VALUES (@u, @i, @p, @now, @now)
+                ON CONFLICT(jellyfin_user_id, item_id) DO UPDATE SET
+                  created_at = CASE WHEN resume_positions.position_ticks = 0 THEN excluded.created_at ELSE resume_positions.created_at END,
+                  changed_at = excluded.changed_at,
+                  position_ticks = excluded.position_ticks
+                WHERE resume_positions.position_ticks <> excluded.position_ticks";
+            cmd.Parameters.AddWithValue("@u", userId.ToString("N"));
+            cmd.Parameters.AddWithValue("@i", itemId.ToString("N"));
+            cmd.Parameters.AddWithValue("@p", positionTicks);
+            cmd.Parameters.AddWithValue("@now", nowUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>Recorded created/changed times for a user's items (absent = never seen change).</summary>
+    public static Dictionary<Guid, (long PositionTicks, DateTime CreatedUtc, DateTime ChangedUtc)> GetResumeStamps(Guid userId)
+    {
+        var result = new Dictionary<Guid, (long, DateTime, DateTime)>();
+        lock (_lock)
+        {
+            using var cmd = Db.CreateCommand();
+            cmd.CommandText = "SELECT item_id, position_ticks, created_at, changed_at FROM resume_positions WHERE jellyfin_user_id = @u AND position_ticks > 0";
+            cmd.Parameters.AddWithValue("@u", userId.ToString("N"));
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                if (!Guid.TryParse(r.GetString(0), out var id)) continue;
+                if (!DateTime.TryParse(r.GetString(2), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var created)) continue;
+                if (!DateTime.TryParse(r.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var changed)) continue;
+                result[id] = (r.GetInt64(1), created, changed);
+            }
+        }
+        return result;
     }
 
     // ── User Library Settings ────────────────────────────────────────────────

@@ -58,3 +58,16 @@ CREATE TABLE IF NOT EXISTS derived_cache (
   cached_at TEXT NOT NULL,
   last_source_change_at TEXT
 );
+
+-- When each user's Jellyfin resume position last changed, from any client (Jellyfin web/apps or
+-- Subsonic). Jellyfin itself keeps no such timestamp (LastPlayedDate moves only on playback start
+-- and played-marking). Reported as bookmark created/changed: clients like Tempus only accept a
+-- server bookmark that is at least as new as their local copy.
+CREATE TABLE IF NOT EXISTS resume_positions (
+  jellyfin_user_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  position_ticks INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  changed_at TEXT NOT NULL,
+  PRIMARY KEY (jellyfin_user_id, item_id)
+);

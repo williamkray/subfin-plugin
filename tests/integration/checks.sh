@@ -159,6 +159,42 @@ expect "share login: createBookmark denied" "$(code createBookmark "$SQ3" "id=$S
 expect "share login: getBookmarks denied" "$(code getBookmarks "$SQ3")" 50
 api deleteShare "$OQ" "id=$SID3" >/dev/null
 
+echo "== bookmarks on a resumable audiobook (Books library)"
+BOOK=$(item AudioBook "Fixture Book")
+[[ "$BOOK" =~ ^[0-9a-f]{32}$ ]] || { echo "audiobook lookup failed: '$BOOK'" >&2; exit 1; }
+bmk() { api getBookmarks "$OQ" | jq -c --arg id "$BOOK" '[."subsonic-response".bookmarks.bookmark[]? | select(.entry.id==$id)][0] // null'; }
+jfpos() { curl -s "$BASE/Users/$OWNER_ID/Items/$BOOK" -H "$AH" | jq -c '[.UserData.Played, .UserData.PlaybackPositionTicks]'; }
+curl -s -o /dev/null -X DELETE "$BASE/UserPlayedItems/$BOOK?userId=$OWNER_ID" -H "$AH"   # clean slate
+T0=$(date -u +%Y-%m-%dT%H:%M:%S)
+expect "createBookmark on audiobook" "$(code createBookmark "$OQ" "id=$BOOK&position=400000")" ok
+expect "Jellyfin resume point set" "$(jfpos)" '[false,4000000000]'
+B1=$(bmk)
+expect "getBookmarks lists it" "$(jq -c '[.position, .entry.type, (.entry | has("path"))]' <<< "$B1")" '[400000,"audiobook",false]'
+expect "bookmark changed is recent" "$(jq -r --arg t "$T0" '.changed[0:19] >= $t' <<< "$B1")" true
+expect "bookmark created = changed when new" "$(jq -r '.created == .changed' <<< "$B1")" true
+sleep 1.2
+# Position moved by a Jellyfin client (not Subsonic): changed advances, created stays
+curl -s -o /dev/null -X POST "$BASE/UserItems/$BOOK/UserData?userId=$OWNER_ID" -H "$AH" -H 'Content-Type: application/json' -d '{"PlaybackPositionTicks":5000000000}'
+B2=$(bmk)
+expect "Jellyfin-side move shows in getBookmarks" "$(jq -r .position <<< "$B2")" 500000
+expect "changed advances after a Jellyfin-side move" "$(jq -r --arg p "$(jq -r .changed <<< "$B1")" '.changed > $p' <<< "$B2")" true
+expect "created unchanged after a move" "$(jq -r .created <<< "$B2")" "$(jq -r .created <<< "$B1")"
+sleep 1.2
+# Same position re-reported (paused player): changed does not move
+curl -s -o /dev/null -X POST "$BASE/UserItems/$BOOK/UserData?userId=$OWNER_ID" -H "$AH" -H 'Content-Type: application/json' -d '{"PlaybackPositionTicks":5000000000}'
+expect "re-reported position keeps changed" "$(bmk | jq -r .changed)" "$(jq -r .changed <<< "$B2")"
+# Marked played in Jellyfin: bookmark gone
+curl -s -o /dev/null -X POST "$BASE/UserPlayedItems/$BOOK?userId=$OWNER_ID" -H "$AH"
+expect "mark played clears the bookmark" "$(bmk)" null
+sleep 1.2
+expect "createBookmark after played" "$(code createBookmark "$OQ" "id=$BOOK&position=420000")" ok
+B3=$(bmk)
+expect "new bookmark after a clear has a new created" "$(jq -r --arg c "$(jq -r .created <<< "$B2")" '.created > $c' <<< "$B3")" true
+expect "deleteBookmark on audiobook" "$(code deleteBookmark "$OQ" "id=$BOOK")" ok
+expect "deleteBookmark clears it" "$(bmk)" null
+expect "Jellyfin resume point cleared" "$(jfpos | jq -c '.[1]')" 0
+expect "XML getBookmarks well-formed" "$(curl -s "$R/getBookmarks.view?${OQ/&f=json/}" | grep -c '<bookmarks')" 1
+
 echo "== podcasts"
 if [ -z "${PODCAST_LIB_ID:-}" ]; then
   expect "podcasts disabled: getPodcasts" "$(code getPodcasts "$OQ")" 0
