@@ -202,7 +202,7 @@ public partial class SubsonicController : ControllerBase
             "getuser" or "getusers" => GetUser(user, format),
             "getscanstatus" => GetScanStatus(format),
             "getnowplaying" => GetNowPlaying(user, format),
-            "saveplayqueue" => SavePlayQueue(auth, p, format),
+            "saveplayqueue" => await SavePlayQueue(auth, user, p, format),
             "getplayqueue" => GetPlayQueue(auth, user, format),
             "getshares" or "createshare" or "updateshare" or "deleteshare"
                 when SubsonicPlugin.Instance?.Configuration?.SharingEnabled == false
@@ -1022,28 +1022,27 @@ public partial class SubsonicController : ControllerBase
             }
         }
 
+        // Items Jellyfin keeps a resume point for (AudioBook — podcast episodes in a Books library).
+        // Most clients scrobble without `time`, and reporting progress at a made-up 0 would erase
+        // the user's resume point in every Jellyfin client. Only report a position we were given.
+        var resumable = item.SupportsPositionTicksResume;
+        var reportPosition = positionTicks.HasValue || !resumable;
+
         try
         {
-            var remoteIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
-            var clientName = Request.Query["c"].ToString() is { Length: > 0 } cn ? cn : (auth.JellyfinDeviceName ?? "Subfin");
-            var clientVersion = Request.Query["v"].ToString() is { Length: > 0 } cv ? cv : "1.0.0";
-            var session = await _sessions.LogSessionActivity(
-                clientName, clientVersion,
-                auth.JellyfinDeviceId ?? "subfin-unknown",
-                auth.JellyfinDeviceName ?? "Subfin Device",
-                remoteIp, user);
+            var session = await SubsonicSession(auth, user);
 
             await _sessions.OnPlaybackStart(new PlaybackStartInfo
             {
                 ItemId = guid,
                 SessionId = session.Id,
-                PositionTicks = 0L,
+                PositionTicks = positionTicks ?? (resumable ? _userData.GetUserData(user, item)?.PlaybackPositionTicks ?? 0L : 0L),
                 PlayMethod = PlayMethod.DirectPlay,
                 IsPaused = false,
                 CanSeek = true
             });
 
-            if (isSubmission)
+            if (isSubmission && reportPosition)
             {
                 await _sessions.OnPlaybackProgress(new PlaybackProgressInfo
                 {
@@ -1061,7 +1060,7 @@ public partial class SubsonicController : ControllerBase
                 });
                 _logger.LogInformation("[Subfin] scrobble: sent start+progress+stop (submission)");
             }
-            else
+            else if (reportPosition)
             {
                 _ = _sessions.OnPlaybackProgress(new PlaybackProgressInfo
                 {
@@ -1071,6 +1070,12 @@ public partial class SubsonicController : ControllerBase
                     IsPaused = false
                 });
                 _logger.LogInformation("[Subfin] scrobble: sent start+progress (now playing)");
+            }
+            else
+            {
+                // Resume position arrives via savePlayQueue; Jellyfin marks the item played itself
+                // once reported progress reaches the end.
+                _logger.LogInformation("[Subfin] scrobble: resumable item without time — sent start only");
             }
         }
         catch (Exception ex)
@@ -1126,13 +1131,72 @@ public partial class SubsonicController : ControllerBase
 
     // ── savePlayQueue / getPlayQueue ─────────────────────────────────────────
 
-    private IActionResult SavePlayQueue(AuthResult auth, QueryParams p, string format)
+    private async Task<IActionResult> SavePlayQueue(AuthResult auth, User user, QueryParams p, string format)
     {
         var ids = Request.Query["id"].Select(s => s ?? "").Where(s => !string.IsNullOrEmpty(s)).ToList();
         var current = p.Get("current");
         var position = p.GetLong("position", 0);
+        var previous = SubsonicStore.GetPlayQueue(auth.SubsonicUsername);
         SubsonicStore.SavePlayQueue(auth.SubsonicUsername, ids, current, 0, position, "");
+
+        // Clients save the queue periodically while playing (Airsonic-Refix every 10 s). For items
+        // with a Jellyfin resume point, report the position as playback progress so it resumes in
+        // Jellyfin clients too; Jellyfin applies its own rules (e.g. near the end → played).
+        // Only when playback actually moved: a save caused by editing the queue in a paused (maybe
+        // stale) client must not overwrite a newer position set in another client.
+        var validPosition = long.TryParse(Request.Query["position"].ToString(), out var pos) && pos >= 0 && pos < long.MaxValue / 10_000L;
+        var moved = previous == null || previous.CurrentId != current || previous.PositionMs != position;
+        if (validPosition && moved && current != null && Guid.TryParse(ItemMapper.StripPrefix(current), out var cg)
+            && _library.GetItemById<Audio>(cg, user) is { SupportsPositionTicksResume: true })
+        {
+            try
+            {
+                var session = await SubsonicSession(auth, user);
+                await _sessions.OnPlaybackProgress(new PlaybackProgressInfo
+                {
+                    ItemId = cg,
+                    SessionId = session.Id,
+                    PositionTicks = pos * 10_000L,
+                    IsPaused = false
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Subfin] savePlayQueue: progress reporting failed (non-fatal)");
+            }
+        }
         return Respond(format, SubsonicEnvelope.Ok(), XmlBuilder.Ping());
+    }
+
+    /// <summary>
+    /// Play-queue position, unless a Jellyfin client left a resume point on the current (resumable)
+    /// item after the queue was saved. A Jellyfin position of 0 never wins: it is what our own
+    /// near-the-end progress report produces (played → position reset), not a user's resume point.
+    /// The 2 s slack ignores the progress written by the savePlayQueue request itself.
+    /// </summary>
+    private long ResumePositionMs(PlayQueueRecord pq, User user)
+    {
+        if (pq.CurrentId == null || !Guid.TryParse(ItemMapper.StripPrefix(pq.CurrentId), out var curGuid)) return pq.PositionMs;
+        if (_library.GetItemById<Audio>(curGuid, user) is not { SupportsPositionTicksResume: true } item) return pq.PositionMs;
+        if (_userData.GetUserData(user, item) is not { PlaybackPositionTicks: > 0 } ud || ud.LastPlayedDate is not DateTime lastPlayed) return pq.PositionMs;
+        if (!DateTime.TryParse(pq.ChangedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var changed)) return pq.PositionMs;
+        return IsNewerResume(lastPlayed, changed) ? ud.PlaybackPositionTicks / 10_000L : pq.PositionMs;
+    }
+
+    internal static bool IsNewerResume(DateTime jellyfinLastPlayedUtc, DateTime queueChangedUtc) =>
+        jellyfinLastPlayedUtc.ToUniversalTime() > queueChangedUtc.ToUniversalTime().AddSeconds(2);
+
+    /// <summary>The Jellyfin session representing this Subsonic client (device), for playback reporting.</summary>
+    private Task<SessionInfo> SubsonicSession(AuthResult auth, User user)
+    {
+        var remoteIp = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
+        var clientName = Request.Query["c"].ToString() is { Length: > 0 } cn ? cn : (auth.JellyfinDeviceName ?? "Subfin");
+        var clientVersion = Request.Query["v"].ToString() is { Length: > 0 } cv ? cv : "1.0.0";
+        return _sessions.LogSessionActivity(
+            clientName, clientVersion,
+            auth.JellyfinDeviceId ?? "subfin-unknown",
+            auth.JellyfinDeviceName ?? "Subfin Device",
+            remoteIp, user);
     }
 
     private IActionResult GetPlayQueue(AuthResult auth, User user, string format)
@@ -1148,18 +1212,20 @@ public partial class SubsonicController : ControllerBase
             return audio != null ? ToSongWithArtist(audio) : null;
         }).Where(s => s != null).Cast<Dictionary<string, object?>>().ToList();
 
+        var positionMs = ResumePositionMs(pq, user);
+
         var json = SubsonicEnvelope.Ok(new()
         {
             ["playQueue"] = new Dictionary<string, object>
             {
                 ["current"] = pq.CurrentId ?? "",
-                ["position"] = pq.PositionMs,
+                ["position"] = positionMs,
                 ["changed"] = pq.ChangedAt ?? "",
                 ["changedBy"] = pq.ChangedBy,
                 ["entry"] = songs,
             }
         });
-        return Respond(format, json, XmlBuilder.PlayQueue(pq.CurrentId, pq.CurrentIndex, pq.PositionMs, pq.ChangedAt, pq.ChangedBy, songs));
+        return Respond(format, json, XmlBuilder.PlayQueue(pq.CurrentId, pq.CurrentIndex, positionMs, pq.ChangedAt, pq.ChangedBy, songs));
     }
 
     // ── Shares ───────────────────────────────────────────────────────────────

@@ -146,8 +146,12 @@ public partial class SubsonicController
         !string.IsNullOrEmpty(path) && locations.Any(l =>
             string.Equals(System.IO.Path.TrimEndingDirectorySeparator(l), System.IO.Path.TrimEndingDirectorySeparator(path), StringComparison.Ordinal));
 
-    private static Dictionary<string, object?> EpisodeDict(PodcastChannelData c, Audio e) =>
-        PodcastMapper.ToEpisode(e, c.Folder.Id, c.Folder.Name, c.State);
+    private Dictionary<string, object?> EpisodeDict(User user, PodcastChannelData c, Audio e) =>
+        PodcastMapper.ToEpisode(e, c.Folder.Id, c.Folder.Name, c.State,
+            e.SupportsPositionTicksResume ? _userData.GetUserData(user, e)?.PlaybackPositionTicks ?? 0 : 0);
+
+    private string? ChannelImageUrl(BaseItem folder) =>
+        folder.HasImage(ImageType.Primary) ? $"{Urls.PublicBase(Request)}/Items/{folder.Id:N}/Images/Primary" : null;
 
     // ── getPodcasts ──────────────────────────────────────────────────────────
 
@@ -169,7 +173,8 @@ public partial class SubsonicController
         }
 
         var dicts = channels.Select(c => PodcastMapper.ToChannel(c.Folder, c.State,
-            includeEpisodes ? c.Episodes.Select(e => EpisodeDict(c, e)).ToList() : null)).ToList();
+            includeEpisodes ? c.Episodes.Select(e => EpisodeDict(user, c, e)).ToList() : null,
+            ChannelImageUrl(c.Folder))).ToList();
 
         var json = SubsonicEnvelope.Ok(new() { ["podcasts"] = new Dictionary<string, object> { ["channel"] = dicts } });
         return Respond(format, json, XmlBuilder.Podcasts(dicts));
@@ -187,7 +192,7 @@ public partial class SubsonicController
             .SelectMany(c => c.Episodes.Select(e => (Channel: c, Episode: e, Date: PodcastMapper.PublishDate(e, c.State))))
             .OrderByDescending(x => x.Date)
             .Take(count)
-            .Select(x => EpisodeDict(x.Channel, x.Episode))
+            .Select(x => EpisodeDict(user, x.Channel, x.Episode))
             .ToList();
 
         var json = SubsonicEnvelope.Ok(new() { ["newestPodcasts"] = new Dictionary<string, object> { ["episode"] = episodes } });
@@ -206,7 +211,7 @@ public partial class SubsonicController
         {
             var e = c.Episodes.FirstOrDefault(x => x.Id == guid);
             if (e == null) continue;
-            var d = EpisodeDict(c, e);
+            var d = EpisodeDict(user, c, e);
             var json = SubsonicEnvelope.Ok(new() { ["podcastEpisode"] = d });
             return Respond(format, json, XmlBuilder.PodcastEpisode(d));
         }

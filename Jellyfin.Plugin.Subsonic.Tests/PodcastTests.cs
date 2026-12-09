@@ -299,3 +299,38 @@ public class PodcastTests : IDisposable
         Assert.Contains("songLyrics", names);
     }
 }
+
+public class PodcastHtmlToTextTests
+{
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("   ", "")]
+    [InlineData("Plain notes", "Plain notes")]
+    [InlineData("<p>One</p><p>Two</p>", "One\nTwo")]
+    [InlineData("a<br>b<br/>c", "a\nb\nc")]
+    [InlineData("Tom &amp; Jerry &lt;3 &nbsp;x", "Tom & Jerry <3 x")]
+    [InlineData("<p>Read <a href=\"https://x\"><strong>this</strong></a> now</p>", "Read this now")]
+    [InlineData("<ul><li>A</li><li>B</li></ul>", "• A\n• B")]
+    [InlineData("<p>x</p><script>alert(1)</script><style>p{}</style><p>y</p>", "x\ny")]
+    [InlineData("<p>a</p>\n\n\n\n<p>b</p>", "a\n\nb")]
+    public void Converts(string? html, string expected) =>
+        Assert.Equal(expected, Jellyfin.Plugin.Subsonic.Mappers.PodcastMapper.HtmlToText(html));
+}
+
+public class PodcastResumeTests
+{
+    private static readonly DateTime Changed = new(2026, 12, 9, 18, 0, 0, DateTimeKind.Utc);
+
+    [Fact] public void NativeResumeLaterWins() => Assert.True(Jellyfin.Plugin.Subsonic.Controllers.SubsonicController.IsNewerResume(Changed.AddMinutes(5), Changed));
+    [Fact] public void SameRequestProgressDoesNotWin() => Assert.False(Jellyfin.Plugin.Subsonic.Controllers.SubsonicController.IsNewerResume(Changed.AddMilliseconds(900), Changed));
+    [Fact] public void OlderResumeLoses() => Assert.False(Jellyfin.Plugin.Subsonic.Controllers.SubsonicController.IsNewerResume(Changed.AddMinutes(-5), Changed));
+
+    [Fact]
+    public void HostileUnclosedScriptIsFast()
+    {
+        var hostile = string.Concat(Enumerable.Repeat("<script>aaaa", 10_000));   // ~120 KB
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Jellyfin.Plugin.Subsonic.Mappers.PodcastMapper.HtmlToText(hostile);
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"took {sw.ElapsedMilliseconds} ms");
+    }
+}

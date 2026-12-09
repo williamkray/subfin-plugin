@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Net;
+using System.Text.RegularExpressions;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Model.Entities;
@@ -20,7 +22,9 @@ public static class PodcastMapper
     public static string ChannelId(Guid folderId) => $"{ChannelPrefix}{folderId:N}";
     public static string EpisodeId(Guid itemId) => $"{EpisodePrefix}{itemId:N}";
 
-    public static Dictionary<string, object?> ToChannel(BaseItem folder, PodcastState state, List<Dictionary<string, object?>>? episodes)
+    /// <param name="imageUrl">Absolute URL of the show image. Some clients (Airsonic-Refix) only
+    /// display <c>originalImageUrl</c> and ignore <c>coverArt</c>.</param>
+    public static Dictionary<string, object?> ToChannel(BaseItem folder, PodcastState state, List<Dictionary<string, object?>>? episodes, string? imageUrl = null)
     {
         var d = new Dictionary<string, object?>
         {
@@ -32,12 +36,14 @@ public static class PodcastMapper
             ["coverArt"] = ChannelId(folder.Id),
             ["status"] = state.Ok ? "completed" : "error",
         };
+        if (!string.IsNullOrEmpty(imageUrl)) d["originalImageUrl"] = imageUrl;
         if (!state.Ok) d["errorMessage"] = state.Error ?? "";
         if (episodes != null) d["episode"] = episodes;
         return d;
     }
 
-    public static Dictionary<string, object?> ToEpisode(Audio item, Guid channelId, string? channelTitle, PodcastState state)
+    /// <param name="positionTicks">The user's Jellyfin resume position, exposed as <c>bookmarkPosition</c> (ms).</param>
+    public static Dictionary<string, object?> ToEpisode(Audio item, Guid channelId, string? channelTitle, PodcastState state, long positionTicks = 0)
     {
         var d = ItemMapper.ToSong(item, albumId: channelId.ToString("N"), albumName: channelTitle, artistId: "");
         d["id"] = EpisodeId(item.Id);
@@ -45,7 +51,7 @@ public static class PodcastMapper
         d["channelId"] = ChannelId(channelId);
         d["parent"] = ChannelId(channelId);
         d["type"] = "podcast";
-        d["description"] = item.Overview ?? "";
+        d["description"] = HtmlToText(item.Overview);
         d["status"] = "completed";
         d["publishDate"] = FormatDate(PublishDate(item, state));
         d["created"] = d["publishDate"];
@@ -55,7 +61,40 @@ public static class PodcastMapper
         d.Remove("path");
         // Episodes carry their own art (sidecar .jpg / embedded cover); fall back to the show's
         d["coverArt"] = item.HasImage(ImageType.Primary) ? item.Id.ToString("N") : ChannelId(channelId);
+        if (positionTicks > 0) d["bookmarkPosition"] = positionTicks / 10_000L;
         return d;
+    }
+
+    private const int MaxNotesLength = 64 * 1024;
+    private static readonly Regex _blockTags = new(@"<\s*(br|/p|/div|/li|/h[1-6]|/tr|/blockquote)\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex _listItem = new(@"<\s*li\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // NonBacktracking (no backreference): linear time on hostile, unclosed <script> runs
+    private static readonly Regex _dropBlocks = new(@"<\s*(?:script|style)\b[^>]*>.*?<\s*/\s*(?:script|style)\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.NonBacktracking);
+    private static readonly Regex _anyTag = new(@"<[^>]*>", RegexOptions.Compiled);
+    private static readonly Regex _hspace = new(@"[ \t\f\v\u00A0]+", RegexOptions.Compiled);
+    private static readonly Regex _bulletGap = new(@"\n{2,}• ", RegexOptions.Compiled);
+    private static readonly Regex _blankLines = new(@"\n{3,}", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Feed show notes are HTML (from the Comment tag). Subsonic descriptions are plain text, and
+    /// clients render them literally, so convert: block ends → newlines, list items → "• ", other
+    /// tags dropped, entities decoded, whitespace collapsed.
+    /// </summary>
+    public static string HtmlToText(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return "";
+        if (!html.Contains('<') && !html.Contains('&')) return html.Trim();
+        if (html.Length > MaxNotesLength) html = html[..MaxNotesLength];
+        var s = _dropBlocks.Replace(html, "");
+        s = _blockTags.Replace(s, "\n");
+        s = _listItem.Replace(s, "\n• ");
+        s = _anyTag.Replace(s, "");
+        s = WebUtility.HtmlDecode(s).Replace("\r\n", "\n").Replace('\r', '\n');
+        var lines = s.Split('\n');
+        for (var i = 0; i < lines.Length; i++) lines[i] = _hspace.Replace(lines[i], " ").Trim();
+        s = string.Join('\n', lines);
+        s = _bulletGap.Replace(s, "\n• ");   // consecutive list items: no blank line between
+        return _blankLines.Replace(s, "\n\n").Trim();
     }
 
     /// <summary>
