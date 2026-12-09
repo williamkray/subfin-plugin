@@ -141,6 +141,24 @@ expect "owner: playlist intact" "$(api getPlaylist "$OQ" "id=$PL" | jq -r '."sub
 expect "owner: deleteShare" "$(code deleteShare "$OQ" "id=$SUID")" ok
 expect "owner: deletePlaylist" "$(code deletePlaylist "$OQ" "id=$PL")" ok
 
+echo "== bookmarks (Jellyfin resume point; music tracks are a no-op)"
+OWNER_ID=$(curl -s "$BASE/Users/Me" -H "$AH" | jq -r .Id)
+PLAYED0=$(curl -s "$BASE/Users/$OWNER_ID/Items/$SONG1" -H "$AH" | jq -c '[.UserData.Played, .UserData.PlaybackPositionTicks]')
+expect "createBookmark on a music track" "$(code createBookmark "$OQ" "id=$SONG1&position=30000")" ok
+expect "music bookmark leaves user data untouched" "$(curl -s "$BASE/Users/$OWNER_ID/Items/$SONG1" -H "$AH" | jq -c '[.UserData.Played, .UserData.PlaybackPositionTicks]')" "$PLAYED0"
+expect "getBookmarks has no music track" "$(api getBookmarks "$OQ" | jq -r --arg id "$SONG1" '[."subsonic-response".bookmarks.bookmark[]?.entry.id] | index($id) == null')" true
+expect "createBookmark invalid position" "$(code createBookmark "$OQ" "id=$SONG1&position=abc")" 10
+expect "createBookmark missing position" "$(code createBookmark "$OQ" "id=$SONG1")" 10
+expect "deleteBookmark on a music track" "$(code deleteBookmark "$OQ" "id=$SONG1")" ok
+expect "restricted: createBookmark in lib2" "$(code createBookmark "$RQ" "id=$OTHERSONG&position=30000")" 70
+expect "restricted: deleteBookmark in lib2" "$(code deleteBookmark "$RQ" "id=$OTHERSONG")" 70
+SH3=$(api createShare "$OQ" "id=$SONG1")
+SU3=$(sr '."subsonic-response".shares.share[0].url' "$SH3" | tr -d '"'); SID3=$(sr '."subsonic-response".shares.share[0].id' "$SH3" | tr -d '"')
+SQ3="u=share_$SID3&p=${SU3#*secret=}&v=1.16.1&c=it&f=json"
+expect "share login: createBookmark denied" "$(code createBookmark "$SQ3" "id=$SONG1&position=30000")" 50
+expect "share login: getBookmarks denied" "$(code getBookmarks "$SQ3")" 50
+api deleteShare "$OQ" "id=$SID3" >/dev/null
+
 echo "== podcasts"
 if [ -z "${PODCAST_LIB_ID:-}" ]; then
   expect "podcasts disabled: getPodcasts" "$(code getPodcasts "$OQ")" 0
@@ -150,7 +168,7 @@ else
   expect "restricted: podcastRole" "$(api getUser "$RQ" | jq -r '."subsonic-response".user.podcastRole')" false
   expect "restricted: getPodcasts" "$(code getPodcasts "$RQ")" 0
   PODS=$(api getPodcasts "$OQ")
-  expect "getPodcasts lists the 2 shows" "$(sr '[."subsonic-response".podcasts.channel[].title] | sort' "$PODS")" '["Broken Show","Fixture Show"]'
+  expect "getPodcasts lists the 3 shows" "$(sr '[."subsonic-response".podcasts.channel[].title] | sort' "$PODS")" '["Broken Show","Fixture Show","Plain Show"]'
   FS=$(sr '."subsonic-response".podcasts.channel[] | select(.title=="Fixture Show")' "$PODS")
   BS=$(sr '."subsonic-response".podcasts.channel[] | select(.title=="Broken Show")' "$PODS")
   FSID=$(jq -r .id <<< "$FS"); BSID=$(jq -r .id <<< "$BS")
@@ -170,6 +188,12 @@ else
   expect "Broken Show status" "$(jq -r .status <<< "$BS")" error
   expect "Broken Show errorMessage" "$(jq -r '(.errorMessage // "") != ""' <<< "$BS")" true
   expect "Broken Show still lists its episode" "$(jq '.episode | length' <<< "$BS")" 1
+  # A show from an external downloader (no .podcast_state.json) is served normally
+  PS=$(sr '."subsonic-response".podcasts.channel[] | select(.title=="Plain Show")' "$PODS"); PSID=$(jq -r .id <<< "$PS")
+  expect "Plain Show (no state file) status" "$(jq -r .status <<< "$PS")" completed
+  expect "Plain Show has no errorMessage" "$(jq -r 'has("errorMessage")' <<< "$PS")" false
+  expect "Plain Show dates: file name, then file mtime" "$(jq -c '[.episode[] | [.title, .publishDate]]' <<< "$PS")" \
+    '[["Plain A","2026-11-02T12:00:00.000Z"],["Plain B","2026-10-15T12:00:00.000Z"],["Undated Episode","2025-06-01T12:00:00.000Z"]]'
   expect "includeEpisodes=false omits episodes" "$(api getPodcasts "$OQ" "includeEpisodes=false" | jq -r '[."subsonic-response".podcasts.channel[] | has("episode")] | any')" false
   expect "getPodcasts id filter" "$(api getPodcasts "$OQ" "id=$FSID" | jq -c '[."subsonic-response".podcasts.channel[].title]')" '["Fixture Show"]'
   expect "getPodcasts unknown id" "$(code getPodcasts "$OQ" "id=pc-00000000000000000000000000000000")" 70
@@ -183,7 +207,20 @@ else
   expect "stream pe- id" "$([[ "$PST" == 200 || "$PST" == 206 ]] && echo yes || echo "$PST")" yes
   expect "download pe- id" "$(http "$R/download.view?$OQ&id=$EP2")" 200
   expect "getCoverArt pc- id (redirect, not 404)" "$(http "$R/getCoverArt.view?$OQ&id=$FSID")" 302
-  expect "refreshPodcasts owner (no provider task)" "$(code refreshPodcasts "$OQ")" 0
+  # No JellyPodcast task here: refreshPodcasts rescans the podcast library, picking up new downloads
+  NEWEP="$MEDIA_DIR/podcasts/Plain Show/2026-12-01 - Plain C.mp3"
+  ffmpeg -v error -y -f lavfi -i "sine=frequency=620:duration=20" -c:a libmp3lame -b:a 128k -id3v2_version 3 \
+    -metadata artist="Plain Host" -metadata album_artist="Plain Host" -metadata album="Plain Show" \
+    -metadata title="Plain C" -metadata track=4 -metadata genre=Podcast "$NEWEP"
+  expect "refreshPodcasts owner (no provider task → library scan)" "$(code refreshPodcasts "$OQ")" ok
+  NEWFOUND=""
+  for _ in $(seq 1 60); do
+    NEWFOUND=$(api getPodcasts "$OQ" "id=$PSID" | jq -r '[."subsonic-response".podcasts.channel[0].episode[]?.title] | index("Plain C") != null')
+    [ "$NEWFOUND" = true ] && break; sleep 1
+  done
+  expect "refreshPodcasts picks up a newly downloaded episode" "$NEWFOUND" true
+  expect "refreshPodcasts again within 30 s (debounced, still ok)" "$(code refreshPodcasts "$OQ")" ok
+  expect "new episode is newest in Plain Show" "$(api getPodcasts "$OQ" "id=$PSID" | jq -r '."subsonic-response".podcasts.channel[0].episode[0].title')" "Plain C"
   expect "refreshPodcasts restricted (non-admin)" "$(code refreshPodcasts "$RQ")" 50
   expect "extensions list getPodcastEpisode" \
     "$(api getOpenSubsonicExtensions "$OQ" | jq -r '[."subsonic-response".openSubsonicExtensions[].name] | index("getPodcastEpisode") != null')" true

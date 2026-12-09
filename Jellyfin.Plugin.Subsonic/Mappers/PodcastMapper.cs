@@ -98,14 +98,42 @@ public static class PodcastMapper
     }
 
     /// <summary>
-    /// The provider's recorded pubDate. Jellyfin's PremiereDate is not usable: it is derived from
-    /// the Year tag (always Jan 1). Falls back to when Jellyfin first saw the file.
+    /// When the episode was published, best source first: the provider's recorded pubDate; a date
+    /// in the file name (<c>2026-11-02 - Title.mp3</c>, the usual naming option of podcast
+    /// downloaders); the file's modified time (downloaders often set it to the pubDate); when
+    /// Jellyfin first saw the file. Jellyfin's PremiereDate is not usable: it is derived from the
+    /// Year tag (always Jan 1).
     /// </summary>
     public static DateTime PublishDate(Audio item, PodcastState state)
     {
         var pub = state.FindEpisode(item.Path)?.PubDateUtc;
         if (pub.HasValue) return pub.Value;
+        if (DateFromFileName(item.Path) is { } named) return named;
+        if (item.DateModified > DateTime.UnixEpoch) return item.DateModified;
         return item.DateCreated == default ? DateTime.UnixEpoch : item.DateCreated;
+    }
+
+    // yyyy-mm-dd / yyyy_mm_dd / yyyy.mm.dd / yyyymmdd, same separator both times, not inside a longer number
+    private static readonly Regex _fileDate = new(
+        @"(?<!\d)(?<y>(?:19|20)\d{2})(?<s>[-_.]?)(?<m>0[1-9]|1[0-2])\k<s>(?<d>0[1-9]|[12]\d|3[01])(?!\d)",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// The first valid calendar date in the file name, or null. Noon UTC, so clients showing it in
+    /// local time keep the same calendar day anywhere within ±12 h of UTC.
+    /// </summary>
+    public static DateTime? DateFromFileName(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        var name = System.IO.Path.GetFileNameWithoutExtension(path);
+        foreach (Match m in _fileDate.Matches(name))
+        {
+            int y = int.Parse(m.Groups["y"].Value, CultureInfo.InvariantCulture),
+                mo = int.Parse(m.Groups["m"].Value, CultureInfo.InvariantCulture),
+                d = int.Parse(m.Groups["d"].Value, CultureInfo.InvariantCulture);
+            if (d <= DateTime.DaysInMonth(y, mo)) return new DateTime(y, mo, d, 12, 0, 0, DateTimeKind.Utc);
+        }
+        return null;
     }
 
     public static string FormatDate(DateTime dt) =>

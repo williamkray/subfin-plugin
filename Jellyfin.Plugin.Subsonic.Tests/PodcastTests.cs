@@ -131,20 +131,53 @@ public class PodcastTests : IDisposable
 
     // ── Cache ──
 
+    // A show downloaded by another tool has no state file: served normally, not as an error
     [Fact]
-    public void Cache_MissingFile_NotOk()
+    public void Cache_MissingFile_IsOkWithoutError()
     {
         var s = PodcastStateCache.LoadForFolder(TempDir());
-        Assert.False(s.Ok);
-        Assert.False(string.IsNullOrEmpty(s.Error));
+        Assert.True(s.Ok);
+        Assert.Null(s.Error);
+        Assert.Null(s.FeedUrl);
+        Assert.Empty(s.EpisodesByFileName);
     }
 
     [Theory]
     [InlineData(null)]
     [InlineData("")]
-    public void Cache_NullOrEmptyPath_NotOk(string? path)
+    public void Cache_NullOrEmptyPath_IsMissing(string? path)
     {
-        Assert.False(PodcastStateCache.LoadForFolder(path).Ok);
+        Assert.Same(PodcastState.Missing, PodcastStateCache.LoadForFolder(path));
+    }
+
+    // ── Publish date from file name (shows without a provider state file) ──
+
+    [Theory]
+    [InlineData("/p/Show/2026-11-02 - Title.mp3", "2026-11-02")]
+    [InlineData("/p/Show/2026_11_02_title.mp3", "2026-11-02")]
+    [InlineData("/p/Show/2026.11.02 Title.m4a", "2026-11-02")]
+    [InlineData("/p/Show/20261102-title.mp3", "2026-11-02")]
+    [InlineData("/p/Show/Title (2024-02-29).mp3", "2024-02-29")]
+    [InlineData("/p/2019-01-01 Show/2026-11-02 - Title.mp3", "2026-11-02")]   // directory names ignored
+    [InlineData("/p/Show/Ep 12 2023-02-30 then 2023-03-01.mp3", "2023-03-01")] // invalid date skipped
+    public void DateFromFileName_Parses(string path, string expected)
+    {
+        Assert.Equal(DateTime.Parse(expected + "T12:00:00Z", null, System.Globalization.DateTimeStyles.AdjustToUniversal),
+            PodcastMapper.DateFromFileName(path));
+        Assert.Equal(DateTimeKind.Utc, PodcastMapper.DateFromFileName(path)!.Value.Kind);
+    }
+
+    [Theory]
+    [InlineData("/p/Show/01 - Episode 1.mp3")]
+    [InlineData("/p/Show/2026-1102 mixed separators.mp3")]
+    [InlineData("/p/Show/id 120261102 inside a number.mp3")]
+    [InlineData("/p/Show/2026-13-01 bad month.mp3")]
+    [InlineData("/p/Show/1850-01-01 too old.mp3")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void DateFromFileName_NoDate(string? path)
+    {
+        Assert.Null(PodcastMapper.DateFromFileName(path));
     }
 
     [Fact]
@@ -209,11 +242,22 @@ public class PodcastTests : IDisposable
     {
         var folder = new Folder { Id = Guid.NewGuid(), Name = "Show" };
         var list = new List<Dictionary<string, object?>>();
-        var d = PodcastMapper.ToChannel(folder, PodcastState.Missing, list);
+        var corrupt = PodcastState.Parse("{not json");
+        var d = PodcastMapper.ToChannel(folder, corrupt, list);
         Assert.Equal("error", d["status"]);
         Assert.Equal("", d["url"]);
-        Assert.Equal(PodcastState.Missing.Error, d["errorMessage"]);
+        Assert.Equal(corrupt.Error, d["errorMessage"]);
         Assert.Same(list, d["episode"]);
+    }
+
+    [Fact]
+    public void ToChannel_NoStateFile_IsCompleted()
+    {
+        var folder = new Folder { Id = Guid.NewGuid(), Name = "Show" };
+        var d = PodcastMapper.ToChannel(folder, PodcastState.Missing, null);
+        Assert.Equal("completed", d["status"]);
+        Assert.Equal("", d["url"]);
+        Assert.False(d.ContainsKey("errorMessage"));
     }
 
     // ── ToEpisode / PublishDate ──
@@ -228,6 +272,20 @@ public class PodcastTests : IDisposable
         var item = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/unknown.mp3", DateCreated = created };
         Assert.Equal(created, PodcastMapper.PublishDate(item, PodcastState.Parse(FullJson)));
         Assert.Equal(created, PodcastMapper.PublishDate(item, PodcastState.Missing));
+    }
+
+    // Precedence for shows without (or not listed in) a state file: file name → mtime → DateCreated
+    [Fact]
+    public void PublishDate_Precedence()
+    {
+        var created = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var modified = new DateTime(2025, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+        var named = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/2026-11-02 - Title.mp3", DateCreated = created, DateModified = modified };
+        Assert.Equal(new DateTime(2026, 11, 2, 12, 0, 0, DateTimeKind.Utc), PodcastMapper.PublishDate(named, PodcastState.Missing));
+        var undated = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/Undated.mp3", DateCreated = created, DateModified = modified };
+        Assert.Equal(modified, PodcastMapper.PublishDate(undated, PodcastState.Missing));
+        var bare = new Audio { Id = Guid.NewGuid(), Path = "/pods/Show/Undated.mp3", DateCreated = created };
+        Assert.Equal(created, PodcastMapper.PublishDate(bare, PodcastState.Missing));
     }
 
     [Fact]

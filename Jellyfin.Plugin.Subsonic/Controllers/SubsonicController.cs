@@ -32,6 +32,8 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Session;
 using MediaBrowser.Model.Tasks;
+using MediaBrowser.Model.IO;
+using MediaBrowser.Controller.Providers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -56,6 +58,8 @@ public partial class SubsonicController : ControllerBase
     private readonly IAuthenticationManager _authManager;
     private readonly ILyricManager _lyricManager;
     private readonly IServerApplicationHost _appHost;
+    private readonly IProviderManager _providerManager;
+    private readonly IFileSystem _fileSystem;
     private readonly ITaskManager _taskManager;
     private readonly ILogger<SubsonicController> _logger;
     private static readonly ConcurrentDictionary<string, byte> _refreshInProgress = new();
@@ -80,6 +84,8 @@ public partial class SubsonicController : ControllerBase
         ILyricManager lyricManager,
         IServerApplicationHost appHost,
         ITaskManager taskManager,
+        IProviderManager providerManager,
+        IFileSystem fileSystem,
         ILogger<SubsonicController> logger)
     {
         _auth = auth;
@@ -94,6 +100,8 @@ public partial class SubsonicController : ControllerBase
         _lyricManager = lyricManager;
         _appHost = appHost;
         _taskManager = taskManager;
+        _providerManager = providerManager;
+        _fileSystem = fileSystem;
         _logger = logger;
     }
 
@@ -203,6 +211,9 @@ public partial class SubsonicController : ControllerBase
             "getscanstatus" => GetScanStatus(format),
             "getnowplaying" => GetNowPlaying(user, format),
             "saveplayqueue" => await SavePlayQueue(auth, user, p, format),
+            "createbookmark" => await CreateBookmark(auth, user, p, format),
+            "deletebookmark" => await DeleteBookmark(auth, user, p, format),
+            "getbookmarks" => GetBookmarks(user, format),
             "getplayqueue" => GetPlayQueue(auth, user, format),
             "getshares" or "createshare" or "updateshare" or "deleteshare"
                 when SubsonicPlugin.Instance?.Configuration?.SharingEnabled == false
@@ -2051,7 +2062,8 @@ public partial class SubsonicController : ControllerBase
             error = ErrorResponse(format, ErrorCode.RequiredParameterMissing, "Missing id");
             return false;
         }
-        if (!Guid.TryParse(ItemMapper.StripPrefix(id), out guid))
+        // Guid.Empty: no such item, and Jellyfin's GetItemById throws on it
+        if (!Guid.TryParse(ItemMapper.StripPrefix(id), out guid) || guid == Guid.Empty)
         {
             error = ErrorResponse(format, ErrorCode.NotFound, "Not found");
             return false;

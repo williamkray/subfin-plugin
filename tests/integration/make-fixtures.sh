@@ -10,6 +10,8 @@
 #   lib2/Other Artist/Other Album/0N - ...mp3              second library (access-restriction tests)
 #   podcasts/Fixture Show/0N - Episode N.mp3              podcast show: 2 episodes + valid .podcast_state.json
 #   podcasts/Broken Show/01 - Broken Episode.mp3           podcast show: 1 episode + corrupt .podcast_state.json
+#   podcasts/Plain Show/<yyyy-mm-dd> - Plain X.mp3         show from an external downloader: no state file,
+#   podcasts/Plain Show/Undated Episode.mp3                 dates from file names / file mtime (2025-06-01 12:00 UTC)
 #
 # Requires ffmpeg. Tracks are short sine tones with ID3 tags (MP4 tags for .m4a).
 set -euo pipefail
@@ -73,6 +75,12 @@ JSON
 EXTRA_META=(-metadata genre=Podcast -metadata "comment=Broken notes")
 track "$OUT/podcasts/Broken Show/01 - Broken Episode.mp3" "Broken Host" "Broken Show" "Broken Episode" 1 "" 540
 printf '{not json' > "$OUT/podcasts/Broken Show/.podcast_state.json"
+# Downloaded by something other than JellyPodcast: no .podcast_state.json
+EXTRA_META=(-metadata genre=Podcast)
+track "$OUT/podcasts/Plain Show/2026-11-02 - Plain A.mp3" "Plain Host" "Plain Show" "Plain A" 1 "" 560
+track "$OUT/podcasts/Plain Show/2026-10-15 - Plain B.mp3" "Plain Host" "Plain Show" "Plain B" 2 "" 580
+track "$OUT/podcasts/Plain Show/Undated Episode.mp3" "Plain Host" "Plain Show" "Undated Episode" 3 "" 600
+touch -d "2025-06-01 12:00:00 UTC" "$OUT/podcasts/Plain Show/Undated Episode.mp3"
 EXTRA_META=()
 rm -f "$COVER"
 echo "fixtures written to $OUT"

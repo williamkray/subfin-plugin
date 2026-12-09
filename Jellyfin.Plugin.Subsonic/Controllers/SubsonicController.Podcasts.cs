@@ -8,6 +8,7 @@ using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Subsonic.Mappers;
 using Jellyfin.Plugin.Subsonic.Response;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
@@ -130,17 +131,38 @@ public partial class SubsonicController
         foreach (var group in items.Where(i => i.ParentId != Guid.Empty).GroupBy(i => i.ParentId))
         {
             var folder = _library.GetItemById<BaseItem>(group.Key, user);
-            // Loose files directly in a library root (its path Folder) are not part of any show
-            if (folder == null || folder.Id == lib.Id || folder is CollectionFolder || folder is UserRootFolder) continue;
-            if (IsLibraryRoot(folder.Path, lib.Locations)) continue;
+            if (!IsShowFolder(folder, lib)) continue;
             var state = PodcastStateCache.LoadForFolder(folder.Path, _logger);
             var episodes = group
                 .OrderByDescending(e => PodcastMapper.PublishDate(e, state))
+                .ThenByDescending(e => e.DateModified)   // file-name dates are per day: stable tie order
+                .ThenBy(e => e.Path, StringComparer.Ordinal)
                 .ToList();
             channels.Add(new PodcastChannelData(folder, state, episodes));
         }
         return channels.OrderBy(c => c.Folder.SortName ?? c.Folder.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }
+
+    /// <summary>
+    /// The show (channel) an episode belongs to — its direct parent folder, when that is a show
+    /// folder inside the podcast library — without enumerating the whole library.
+    /// </summary>
+    private PodcastChannelData? TryGetPodcastChannel(User user, PodcastLibrary lib, Audio episode)
+    {
+        if (episode.ParentId == Guid.Empty) return null;
+        var folder = _library.GetItemById<BaseItem>(episode.ParentId, user);
+        if (!IsShowFolder(folder, lib) || !IsUnderLibrary(folder.Path, lib.Locations)) return null;
+        return new PodcastChannelData(folder, PodcastStateCache.LoadForFolder(folder.Path, _logger), [episode]);
+    }
+
+    // Loose files directly in a library root (its path Folder) are not part of any show
+    private static bool IsShowFolder([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] BaseItem? folder, PodcastLibrary lib) =>
+        folder != null && folder.Id != lib.Id && folder is not CollectionFolder && folder is not UserRootFolder
+        && !IsLibraryRoot(folder.Path, lib.Locations);
+
+    private static bool IsUnderLibrary(string? path, string[] locations) =>
+        !string.IsNullOrEmpty(path) && locations.Any(l =>
+            path.StartsWith(System.IO.Path.TrimEndingDirectorySeparator(l) + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal));
 
     private static bool IsLibraryRoot(string? path, string[] locations) =>
         !string.IsNullOrEmpty(path) && locations.Any(l =>
@@ -191,6 +213,8 @@ public partial class SubsonicController
         var episodes = LoadPodcastChannels(user, lib)
             .SelectMany(c => c.Episodes.Select(e => (Channel: c, Episode: e, Date: PodcastMapper.PublishDate(e, c.State))))
             .OrderByDescending(x => x.Date)
+            .ThenByDescending(x => x.Episode.DateModified)
+            .ThenBy(x => x.Episode.Path, StringComparer.Ordinal)
             .Take(count)
             .Select(x => EpisodeDict(user, x.Channel, x.Episode))
             .ToList();
@@ -207,15 +231,12 @@ public partial class SubsonicController
         if (lib == null) return PodcastsDisabled(format);
         if (!TryParseItemId(p.Get("id"), format, out var guid, out var error)) return error!;
 
-        foreach (var c in LoadPodcastChannels(user, lib))
-        {
-            var e = c.Episodes.FirstOrDefault(x => x.Id == guid);
-            if (e == null) continue;
-            var d = EpisodeDict(user, c, e);
-            var json = SubsonicEnvelope.Ok(new() { ["podcastEpisode"] = d });
-            return Respond(format, json, XmlBuilder.PodcastEpisode(d));
-        }
-        return ErrorResponse(format, ErrorCode.NotFound, "Podcast episode not found.");
+        var item = _library.GetItemById<Audio>(guid, user);
+        var c = item == null ? null : TryGetPodcastChannel(user, lib, item);
+        if (c == null) return ErrorResponse(format, ErrorCode.NotFound, "Podcast episode not found.");
+        var d = EpisodeDict(user, c, item!);
+        var json = SubsonicEnvelope.Ok(new() { ["podcastEpisode"] = d });
+        return Respond(format, json, XmlBuilder.PodcastEpisode(d));
     }
 
     // ── refreshPodcasts (admin) ──────────────────────────────────────────────
@@ -224,16 +245,44 @@ public partial class SubsonicController
     {
         if (!user.HasPermission(PermissionKind.IsAdministrator))
             return ErrorResponse(format, ErrorCode.NotAuthorized, "Only administrators can refresh podcasts.");
-        if (ResolvePodcastLibrary(user) == null) return PodcastsDisabled(format);
+        var lib = ResolvePodcastLibrary(user);
+        if (lib == null) return PodcastsDisabled(format);
 
         var worker = _taskManager.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == PodcastRefreshTaskKey);
-        if (worker == null)
-            return ErrorResponse(format, ErrorCode.Generic, $"No podcast provider task '{PodcastRefreshTaskKey}' found. Install the JellyPodcast plugin.");
-
-        // QueueScheduledTask starts it when idle (checked under TaskManager's lock) or queues a run
-        _logger.LogInformation("[Subfin] refreshPodcasts: queueing {Task} for {User} (state {State})", PodcastRefreshTaskKey, user.Username, worker.State);
-        _taskManager.QueueScheduledTask(worker.ScheduledTask, new TaskOptions());
+        if (worker != null)
+        {
+            // JellyPodcast fetches the feeds and downloads new episodes itself.
+            // QueueScheduledTask starts it when idle (checked under TaskManager's lock) or queues a run
+            _logger.LogInformation("[Subfin] refreshPodcasts: queueing {Task} for {User} (state {State})", PodcastRefreshTaskKey, user.Username, worker.State);
+            _taskManager.QueueScheduledTask(worker.ScheduledTask, new TaskOptions());
+        }
+        else if (TryClaimPodcastScan())
+        {
+            // Episodes are downloaded by something outside Jellyfin: rescan just the podcast
+            // library so new files show up (what the per-library "Scan" in Jellyfin's UI does)
+            _logger.LogInformation("[Subfin] refreshPodcasts: no {Task} task — queueing a scan of the podcast library for {User}", PodcastRefreshTaskKey, user.Username);
+            _providerManager.QueueRefresh(lib.Id, new MetadataRefreshOptions(new DirectoryService(_fileSystem))
+            {
+                MetadataRefreshMode = MetadataRefreshMode.Default,
+                ImageRefreshMode = MetadataRefreshMode.Default,
+            }, RefreshPriority.High);
+        }
+        else
+            _logger.LogInformation("[Subfin] refreshPodcasts: podcast library scan already queued in the last {Seconds} s — skipped", PodcastScanDebounce.TotalSeconds);
         return Respond(format, SubsonicEnvelope.Ok(), XmlBuilder.Ping());
+    }
+
+    // QueueRefresh does not de-duplicate: without this, a client refreshing on every pull-to-refresh
+    // would stack full library validations
+    private static readonly TimeSpan PodcastScanDebounce = TimeSpan.FromSeconds(30);
+    private static long _lastPodcastScanTicks;
+
+    private static bool TryClaimPodcastScan()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var last = System.Threading.Interlocked.Read(ref _lastPodcastScanTicks);
+        return now - last >= PodcastScanDebounce.Ticks
+            && System.Threading.Interlocked.CompareExchange(ref _lastPodcastScanTicks, now, last) == last;
     }
 
     private IActionResult PodcastsDisabled(string format) =>

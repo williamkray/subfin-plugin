@@ -13,13 +13,14 @@ public sealed record PodcastEpisodeState(string Guid, string FileName, DateTime?
 
 /// <summary>
 /// Read-only view of a show folder's <c>.podcast_state.json</c>, written by the podcast provider
-/// plugin (StevanFreeborn/JellyPodcast v2.x). Subfin never writes it.
+/// plugin (StevanFreeborn/JellyPodcast v2.x). Subfin never writes it. The file is optional: shows
+/// downloaded by any other tool have none and are served from the library alone.
 /// </summary>
 public sealed class PodcastState
 {
     public const string FileName = ".podcast_state.json";
 
-    /// <summary>False when the file is missing or unreadable — the channel is reported as <c>error</c>.</summary>
+    /// <summary>False when the file exists but is unreadable — the channel is reported as <c>error</c>.</summary>
     public bool Ok { get; init; }
     public string? Error { get; init; }
     public string? FeedId { get; init; }
@@ -29,7 +30,8 @@ public sealed class PodcastState
     public IReadOnlyDictionary<string, PodcastEpisodeState> EpisodesByFileName { get; init; } =
         new Dictionary<string, PodcastEpisodeState>(StringComparer.OrdinalIgnoreCase);
 
-    public static PodcastState Missing { get; } = new() { Ok = false, Error = "Podcast state file not found." };
+    /// <summary>No state file: a show managed outside JellyPodcast. Not an error.</summary>
+    public static PodcastState Missing { get; } = new() { Ok = true };
 
     public PodcastEpisodeState? FindEpisode(string? audioPath)
     {

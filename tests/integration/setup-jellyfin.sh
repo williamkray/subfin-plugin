@@ -9,7 +9,7 @@
 #   - libraries lib1 + lib2 from make-fixtures.sh (+ Music-type "podcasts" library and Subfin PodcastLibraryId on 12.x ABIs only)
 #   - admin "owner" (all libraries) and "restricted" (lib1 only), password "password123"
 #   - one linked Subsonic device each
-# Writes <workdir>/env with BASE, OWNER_P, RESTRICTED_P, ADMIN_TOKEN, RESTRICTED_ID, LIB1_ID, LIB2_ID, PODCAST_LIB_ID (empty on 10.11).
+# Writes <workdir>/env with BASE, OWNER_P, RESTRICTED_P, ADMIN_TOKEN, RESTRICTED_ID, LIB1_ID, LIB2_ID, PODCAST_LIB_ID (empty on 10.11), MEDIA_DIR.
 set -euo pipefail
 
 IMAGE="$1"; DLL="$2"; VERSION="$3"; ABI="$4"; PORT="${5:-8099}"; WORK="${6:-/tmp/subfin-it}"
@@ -61,7 +61,7 @@ for lib in lib1 lib2; do
     -d "{\"LibraryOptions\":{\"PathInfos\":[{\"Path\":\"/media/$lib\"}]}}" >/dev/null
 done
 PODCASTS=false; EXPECT=12   # 10 tracks in lib1 + 2 in lib2
-case "$ABI" in 12.*) PODCASTS=true; EXPECT=15   # + 3 podcast episodes
+case "$ABI" in 12.*) PODCASTS=true; EXPECT=18   # + 6 podcast episodes
   curl -sf -X POST "$J/Library/VirtualFolders?name=podcasts&collectionType=music&refreshLibrary=false" -H "$AH" \
     -H 'Content-Type: application/json' \
     -d '{"LibraryOptions":{"PathInfos":[{"Path":"/media/podcasts"}]}}' >/dev/null ;;
@@ -117,5 +117,6 @@ RESTRICTED_ID=$RESTRICTED_ID
 LIB1_ID=$LIB1_ID
 LIB2_ID=$LIB2_ID
 PODCAST_LIB_ID=$PODCAST_LIB_ID
+MEDIA_DIR=$WORK/media
 ENV
 echo "[setup] Jellyfin $IMAGE ready at $J with Subfin $VERSION — env: $WORK/env"

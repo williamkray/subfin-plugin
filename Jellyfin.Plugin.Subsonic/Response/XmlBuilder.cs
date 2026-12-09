@@ -183,6 +183,22 @@ public static class XmlBuilder
     public static string PodcastEpisode(Dictionary<string, object?> episode) => OkEnvelope(w =>
         WriteDictAsElement(w, "podcastEpisode", episode));
 
+    /// <summary>getBookmarks: &lt;bookmarks&gt;&lt;bookmark position=… ...&gt;&lt;entry .../&gt;&lt;/bookmark&gt;&lt;/bookmarks&gt;</summary>
+    public static string Bookmarks(List<Dictionary<string, object?>> bookmarks) => OkEnvelope(w =>
+    {
+        w.WriteStartElement("bookmarks", Ns);
+        foreach (var b in bookmarks)
+        {
+            w.WriteStartElement("bookmark", Ns);
+            foreach (var kv in b)   // attributes first, the entry child after
+                if (kv.Value is not Dictionary<string, object?>) WriteAttr(w, kv.Key, kv.Value);
+            if (b.TryGetValue("entry", out var e) && e is Dictionary<string, object?> entry)
+                WriteDictAsElement(w, "entry", entry);
+            w.WriteEndElement();
+        }
+        w.WriteEndElement();
+    });
+
     // ── Music Folders ────────────────────────────────────────────────────────
 
     public static string MusicFolders(List<(string Id, string Name)> folders) => OkEnvelope(w =>

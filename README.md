@@ -75,3 +75,50 @@ Admins can delete any share from that page. Non-admins can only delete their own
 ### Library selection
 
 Each user can choose which Jellyfin music libraries are visible through Subsonic clients. Open the device manager and use the **Library Selection** section. Deselecting all libraries shows everything (no restriction).
+
+### Podcasts (Jellyfin 12.x)
+
+Subfin serves podcasts to Subsonic clients through the podcast endpoints (`getPodcasts`,
+`getNewestPodcasts`, `getPodcastEpisode`, `refreshPodcasts`). Subfin doesn't download feeds
+itself; it serves a library that something else fills:
+
+- **[JellyPodcast](https://github.com/StevanFreeborn/JellyPodcast)** (recommended): a Jellyfin
+  plugin that subscribes to feeds and downloads episodes. Subfin reads its per-show
+  `.podcast_state.json` for the feed URL and exact publish dates, and `refreshPodcasts` runs its
+  refresh task.
+- **Any other downloader** that writes files into the library. Subfin works from the library
+  alone. When JellyPodcast isn't installed, `refreshPodcasts` rescans the podcast library so new
+  downloads show up (at most once every 30 s). Otherwise Jellyfin's library monitor or scheduled
+  scan picks them up.
+
+Setup: create a **Books** library for the podcast folder, then choose it under **Podcast library**
+in the plugin settings. Use a Books library rather than a Music library: Jellyfin keeps playback
+positions for Books items, so episodes resume across Subsonic and Jellyfin clients.
+
+Folder layout expected:
+
+```
+<podcast library>/
+  <Show name>/            one folder per show = one podcast channel
+    cover.jpg             show artwork (optional)
+    <episode files>       one file per episode, directly inside the show folder
+```
+
+Publish dates come from the first available of:
+1. JellyPodcast's state file.
+2. A date in the file name: `2026-11-02 - Title.mp3`, `2026_11_02`, `2026.11.02` or `20261102`.
+   The first date in the name is used, so put it at the start.
+3. The file's modified time. That only works if the downloader sets it to the publish date, and
+   copies keep it (`cp -p`, `rsync -t`).
+4. The file's creation date as recorded by Jellyfin.
+
+With another downloader, name files with a date prefix so episodes sort correctly. Episode show
+notes come from the file's comment tag.
+
+**Resuming across clients.** Positions are stored as Jellyfin resume points, through
+`createBookmark`, `savePlayQueue` and `scrobble`. They show up in clients as bookmarks, the saved
+play queue, and each episode's `bookmarkPosition`.
+- **DSub2000** offers to resume when you start an episode.
+- **Tempus** resumes from Home → *Continue listening*. Episodes started from the podcast screen
+  play from the beginning.
+- **Airsonic-Refix** resumes through its saved play queue.
