@@ -9,6 +9,22 @@
     "owner": "williamkray",
     "versions": [
       {
+        "checksum": "7923378173f1bda33539f3ce838d248e",
+        "changelog": "c2c8580 release: bump to v10.11.6.4\ndbe4cd2 fix: repeated now-playing scrobbles no longer count extra plays\n38505b2 fix: bookmark created/changed reflect when the resume position last changed\n6892ff1 feat: Subsonic bookmarks for podcast resume; podcasts from any downloader\n28b6f5f fix: podcast art, plain-text show notes, cross-client resume for audiobooks\n599f10e feat: podcasts via OpenSubsonic endpoints (Jellyfin 12.x), issues/33 phase 1\n846b939 release: update manifest for v10.11.6.2 [skip ci]",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/williamkray/subfin-plugin/releases/download/v10.11.6.4/jellyfin-plugin-subfin_12.0.6.4.zip",
+        "timestamp": "2026-12-09T23:05:39Z",
+        "version": "12.0.6.4"
+      },
+      {
+        "checksum": "18f5f4e494e717127c0bfeaf2e13cc2f",
+        "changelog": "c2c8580 release: bump to v10.11.6.4\ndbe4cd2 fix: repeated now-playing scrobbles no longer count extra plays\n38505b2 fix: bookmark created/changed reflect when the resume position last changed\n6892ff1 feat: Subsonic bookmarks for podcast resume; podcasts from any downloader\n28b6f5f fix: podcast art, plain-text show notes, cross-client resume for audiobooks\n599f10e feat: podcasts via OpenSubsonic endpoints (Jellyfin 12.x), issues/33 phase 1\n846b939 release: update manifest for v10.11.6.2 [skip ci]",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/williamkray/subfin-plugin/releases/download/v10.11.6.4/jellyfin-plugin-subfin_10.11.6.4.zip",
+        "timestamp": "2026-12-09T23:05:39Z",
+        "version": "10.11.6.4"
+      },
+      {
         "checksum": "19b1c6f7e1e30a8bdb670d9390b9dd77",
         "changelog": "f7741d9 release: bump to v10.11.6.2\nf80881a feat: share page player pins to the top as a mini player when scrolled (resolves #10)\n6912408 fix: getRandomSongs ignored genre/fromYear/toYear filters\n0811ce2 release: update manifest for v10.11.6.1 [skip ci]",
         "targetAbi": "12.0.0.0",
