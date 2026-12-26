@@ -136,17 +136,38 @@ public static class XmlBuilder
 
     public static string OpenSubsonicExtensions() => OpenSubsonicExtensions(BaseExtensions);
 
+    /// <summary>
+    /// One &lt;openSubsonicExtensions name="..."&gt; per extension, directly under the envelope,
+    /// with each version as the text of a &lt;versions&gt; child.
+    /// </summary>
     public static string OpenSubsonicExtensions(IEnumerable<(string Name, int[] Versions)> extensions) => OkEnvelope(w =>
     {
-        w.WriteStartElement("openSubsonicExtensions", Ns);
         foreach (var (name, versions) in extensions)
         {
-            w.WriteStartElement("extension", Ns);
+            w.WriteStartElement("openSubsonicExtensions", Ns);
             w.WriteAttributeString("name", name);
             foreach (var v in versions)
+                w.WriteElementString("versions", Ns, v.ToString(CultureInfo.InvariantCulture));
+            w.WriteEndElement();
+        }
+    });
+
+    /// <summary>getLyricsBySongId: the lyric text is the content of each &lt;line&gt;, not an attribute.</summary>
+    public static string LyricsList(IEnumerable<Dictionary<string, object>> structuredLyrics) => OkEnvelope(w =>
+    {
+        w.WriteStartElement("lyricsList", Ns);
+        foreach (var entry in structuredLyrics)
+        {
+            w.WriteStartElement("structuredLyrics", Ns);
+            w.WriteAttributeString("lang", (string)entry["lang"]);
+            w.WriteAttributeString("synced", (bool)entry["synced"] ? "true" : "false");
+            w.WriteAttributeString("displayArtist", (string)entry["displayArtist"]);
+            w.WriteAttributeString("displayTitle", (string)entry["displayTitle"]);
+            foreach (var line in ((List<object>)entry["line"]).Cast<Dictionary<string, object>>())
             {
-                w.WriteStartElement("version", Ns);
-                w.WriteAttributeString("value", v.ToString(CultureInfo.InvariantCulture));
+                w.WriteStartElement("line", Ns);
+                w.WriteAttributeString("start", line["start"].ToString());
+                w.WriteString((string)line["value"]);
                 w.WriteEndElement();
             }
             w.WriteEndElement();

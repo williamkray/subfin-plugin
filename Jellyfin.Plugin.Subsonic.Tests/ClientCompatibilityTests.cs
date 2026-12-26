@@ -204,10 +204,9 @@ public class ClientCompatibilityTests
         var xml = XmlBuilder.OpenSubsonicExtensions();
         var doc = Parse(xml);
         var ns = "http://subsonic.org/restapi";
-        var extensions = doc.DocumentElement!["openSubsonicExtensions", ns]!;
 
         var found = false;
-        foreach (XmlElement ext in extensions.ChildNodes)
+        foreach (XmlElement ext in doc.DocumentElement!.GetElementsByTagName("openSubsonicExtensions", ns))
         {
             if (ext.GetAttribute("name") == "songLyrics")
             {
@@ -216,5 +215,58 @@ public class ClientCompatibilityTests
             }
         }
         Assert.True(found, "openSubsonicExtensions must include an extension named 'songLyrics'");
+    }
+
+    // ── Amperfy (XML) ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Each extension is its own &lt;openSubsonicExtensions name="..."&gt; directly under the response.
+    /// Amperfy reads the name from that element and never requests lyrics without songLyrics.
+    /// </summary>
+    [Fact]
+    public void Amperfy_OpenSubsonicExtensions_OneElementPerExtension()
+    {
+        var root = Parse(XmlBuilder.OpenSubsonicExtensions([("songLyrics", [1]), ("template", [1, 2])])).DocumentElement!;
+
+        Assert.Equal(
+            "<openSubsonicExtensions name=\"songLyrics\" xmlns=\"http://subsonic.org/restapi\"><versions>1</versions></openSubsonicExtensions>" +
+            "<openSubsonicExtensions name=\"template\" xmlns=\"http://subsonic.org/restapi\"><versions>1</versions><versions>2</versions></openSubsonicExtensions>",
+            root.InnerXml);
+    }
+
+    /// <summary>
+    /// Lyric text is the content of &lt;line&gt;; as a "value" attribute Amperfy would show blank lines.
+    /// </summary>
+    [Fact]
+    public void Amperfy_LyricsList_LineTextIsElementContent()
+    {
+        var ns = "http://subsonic.org/restapi";
+        var xml = XmlBuilder.LyricsList(
+        [
+            new Dictionary<string, object>
+            {
+                ["lang"] = "und",
+                ["synced"] = true,
+                ["displayArtist"] = "Artist",
+                ["displayTitle"] = "Title",
+                ["line"] = new List<object>
+                {
+                    new Dictionary<string, object> { ["start"] = 0, ["value"] = "Salt & <pepper>" },
+                    new Dictionary<string, object> { ["start"] = 2000, ["value"] = "" },
+                },
+            },
+        ]);
+        var lyrics = Parse(xml).DocumentElement!["lyricsList", ns]!["structuredLyrics", ns]!;
+        Assert.Equal("true", lyrics.GetAttribute("synced"));
+
+        var lines = lyrics.GetElementsByTagName("line", ns);
+        Assert.Equal(2, lines.Count);
+        var first = (XmlElement)lines[0]!;
+        Assert.Equal("0", first.GetAttribute("start"));
+        Assert.Equal("Salt & <pepper>", first.InnerText);
+        Assert.False(first.HasAttribute("value"));
+        var second = (XmlElement)lines[1]!;
+        Assert.Equal("2000", second.GetAttribute("start"));
+        Assert.Equal("", second.InnerText);
     }
 }
