@@ -350,7 +350,7 @@ public class PodcastTests : IDisposable
     public void Xml_OpenSubsonicExtensions_Default()
     {
         var doc = XDocument.Parse(XmlBuilder.OpenSubsonicExtensions());
-        var names = doc.Root!.Element(Ns + "openSubsonicExtensions")!.Elements(Ns + "extension")
+        var names = doc.Root!.Elements(Ns + "openSubsonicExtensions")
             .Select(x => (string?)x.Attribute("name")).ToList();
         Assert.Contains("template", names);
         Assert.Contains("transcodeOffset", names);
