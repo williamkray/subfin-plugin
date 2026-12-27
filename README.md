@@ -1,3 +1,5 @@
+> **This project has moved.** Its home is now <https://git.mssj.me/wreck/subfin-plugin>. This GitHub repository is a mirror of that one; please go there for the latest code and releases.
+
 # Subfin — Subsonic plugin for Jellyfin
 
 Exposes an [OpenSubsonic](https://opensubsonic.netlify.app/)-compatible REST API directly from Jellyfin. Subsonic and Navidrome clients connect to your existing Jellyfin server — no separate process, no proxy.
